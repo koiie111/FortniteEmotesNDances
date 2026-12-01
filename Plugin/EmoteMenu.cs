@@ -115,8 +115,7 @@ public partial class Plugin
             if (number < 1)
                 return null;
 
-            var purchased = GetPurchasedModels(player.SteamID);
-            if (purchased == null)
+            if (GetPurchasedModels(player.SteamID) is not { } purchased)
                 return null;
 
             foreach (var item in Config.EmoteDances)
@@ -137,6 +136,6 @@ public partial class Plugin
         {
             return CatalogSearch.FindByToken(Config.EmoteDances, name, emote, GetEmoteTranslation);
         }
-        return Config.EmoteDances.FirstOrDefault(x => GetEmoteTranslation(x.Name).Equals(name) && x.IsEmote == emote);
+        return CatalogSearch.FindExact(Config.EmoteDances, name, emote, GetEmoteTranslation);
     }
 }

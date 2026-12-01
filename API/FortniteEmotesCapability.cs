@@ -39,7 +39,21 @@ public sealed class FortniteEmotesCapability : IFortniteEmotesAPI
     public event IFortniteEmotesAPI.OnPlayerEmoteFunc? OnPlayerEmotePre;
 
     private HookResult NotifyConsumers(CCSPlayerController player, Emote emote) =>
-        OnPlayerEmotePre?.Invoke(player, emote) ?? HookResult.Continue;
+        InvokePreHandlers(OnPlayerEmotePre, player, emote);
+
+    public static HookResult InvokePreHandlers(IFortniteEmotesAPI.OnPlayerEmoteFunc? handlers, CCSPlayerController player, Emote emote)
+    {
+        var strongest = HookResult.Continue;
+        foreach (var handler in Delegate.EnumerateInvocationList(handlers))
+        {
+            var result = handler(player, emote);
+            if (result == HookResult.Stop)
+                return HookResult.Stop;
+            if (result > strongest)
+                strongest = result;
+        }
+        return strongest;
+    }
 
     public bool PlayEmote(CCSPlayerController player, string name, ref string error)
     {

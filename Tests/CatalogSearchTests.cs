@@ -5,6 +5,21 @@ namespace FortniteEmotes;
 
 public class CatalogSearchTests
 {
+    [Fact]
+    public void ExactLookupAcceptsCatalogAndTranslatedNamesAndPrefersCatalogIdentity()
+    {
+        var other = new Emote { Name = "AnotherDance", IsEmote = false };
+        var dance = new Emote { Name = "DanceMoves", IsEmote = false };
+        var emote = new Emote { Name = "DanceMoves" };
+        List<Emote> catalog = [other, emote, dance];
+        string Translate(string name) => name == "AnotherDance" ? "DanceMoves" : "Dance Moves";
+
+        Assert.Same(dance, CatalogSearch.FindExact(catalog, "DanceMoves", false, Translate));
+        Assert.Same(dance, CatalogSearch.FindExact(catalog, "Dance Moves", false, Translate));
+        Assert.Same(emote, CatalogSearch.FindExact(catalog, "DanceMoves", true, Translate));
+        Assert.Null(CatalogSearch.FindExact(catalog, "Moves", false, Translate));
+    }
+
     [Theory]
     [InlineData("wave")]
     [InlineData("ПРИВЕТ")]

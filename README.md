@@ -47,10 +47,11 @@ Configure the connection in `configs/plugins/FortniteEmotesNDances/FortniteEmote
 }
 ```
 
-`expires` is a Unix timestamp. Set it to `0` for permanent access. Newly purchased access becomes visible after `AccessCacheSeconds` (30 seconds by default).
+`expires` is a Unix timestamp. Set it to `0` for permanent access. The plugin checks this deadline on each selection. It refreshes purchases on demand after `AccessCacheSeconds` (30 seconds by default). If a database read fails, purchase checks for that player deny access and can retry after five seconds, including when MySQL was offline at startup.
 
 ## Installation
 - After installing all the dependencies, drag and drop this plugin's latest release under `addons/counterstrikesharp`
+- The release includes `shared/KitsuneMenu/KitsuneMenu.dll`. When upgrading from an older package, remove its old `plugins/FortniteEmotesNDances/KitsuneMenu.dll` copy.
 - Open `cfg/multiaddonmanager/multiaddonmanager.cfg` and edit `mm_extra_addons` to add `3328582199`.
 - When upgrading, install the plugin and its matching shared `FortniteEmotesNDancesAPI` DLL from the same release. Restart the CS2 process to load the updated shared assembly.
 

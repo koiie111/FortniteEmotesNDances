@@ -16,3 +16,8 @@ jobs:
           dotnet-version: 10.0.x
       - run: dotnet test Tests/FortniteEmotes.Tests.csproj -c Release
       - run: dotnet publish Plugin/FortniteEmotesNDances.csproj -c Release
+      - name: Check packaged KitsuneMenu
+        working-directory: Plugin/FortniteEmotesNDances
+        run: |
+          cmp ../../lib/KitsuneMenu.dll shared/KitsuneMenu/KitsuneMenu.dll
+          test ! -e plugins/FortniteEmotesNDances/KitsuneMenu.dll

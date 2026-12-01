@@ -11,13 +11,14 @@ public partial class Plugin
 {
     private const string AccessTable = "fortnite_emotes_access";
 
-    private sealed record AccessCacheEntry(HashSet<string> Models, DateTime ExpiresAt);
+    private const int AccessRetrySeconds = 5;
+    private static readonly Dictionary<string, ulong> NoPurchases = new();
+    private sealed record AccessCacheEntry(Dictionary<string, ulong>? Models, DateTimeOffset RefreshAfter);
 
     // Access state is owned by the game thread. The query only returns a detached set of names.
     private readonly Dictionary<ulong, AccessCacheEntry> _accessCache = new();
     private readonly Dictionary<ulong, object> _accessLoads = new();
     private string _databaseConnectionString = "";
-    private volatile bool _databaseAvailable;
     private sealed class PendingAccessAction(CCSPlayerController player, Action action)
     {
         internal readonly CCSPlayerController Player = player;
@@ -46,32 +47,11 @@ public partial class Plugin
         _accessCache.Clear();
         _accessLoads.Clear();
 
-        // Never touch the database on the game thread: a slow query stalls the tick and
-        // can contribute to network backlogs and disconnects.
-        Task.Run(() =>
+        // A failed purchase query is retried on demand, including after a cold start.
+        Server.NextWorldUpdate(() =>
         {
-            try
-            {
-                using var connection = new MySqlConnection(_databaseConnectionString);
-                connection.Open();
-                using var command = connection.CreateCommand();
-                command.CommandText = $"SELECT `model` FROM `{AccessTable}` LIMIT 0";
-                command.ExecuteNonQuery();
-                _databaseAvailable = true;
-                Logger.LogInformation("Database access checks initialized using table {Table}.", AccessTable);
-
-                if (!_pluginUnloading)
-                    Server.NextWorldUpdate(() =>
-                    {
-                        if (!_pluginUnloading)
-                            PrefetchAccessForConnectedPlayers();
-                    });
-            }
-            catch (Exception exception)
-            {
-                _databaseAvailable = false;
-                Logger.LogError(exception, "Database access checks are unavailable. Players will not be able to use purchased emotes or dances.");
-            }
+            if (!_pluginUnloading)
+                PrefetchAccessForConnectedPlayers();
         });
     }
 
@@ -80,7 +60,7 @@ public partial class Plugin
         foreach (var player in Utilities.GetPlayers())
         {
             if (player.IsValid && !player.IsBot && !player.IsHLTV)
-                LoadAccessAsync(player.SteamID);
+                GetPurchasedModels(player.SteamID);
         }
     }
 
@@ -89,7 +69,7 @@ public partial class Plugin
     {
         var player = @event.Userid;
         if (player != null && player.IsValid && !player.IsBot && !player.IsHLTV)
-            LoadAccessAsync(player.SteamID);
+            GetPurchasedModels(player.SteamID);
 
         return HookResult.Continue;
     }
@@ -116,7 +96,7 @@ public partial class Plugin
 
     private void LoadAccessAsync(ulong steamId)
     {
-        if (_pluginUnloading || !_databaseAvailable || steamId == 0 || _accessLoads.ContainsKey(steamId))
+        if (_pluginUnloading || steamId == 0 || _accessLoads.ContainsKey(steamId))
             return;
 
         var load = new object();
@@ -126,15 +106,15 @@ public partial class Plugin
 
         _ = Task.Run(async () =>
         {
-            HashSet<string>? models = null;
+            Dictionary<string, ulong>? models = null;
             try
             {
-                var purchased = new HashSet<string>(StringComparer.OrdinalIgnoreCase);
+                var purchased = new Dictionary<string, ulong>(StringComparer.OrdinalIgnoreCase);
                 await using var connection = new MySqlConnection(connectionString);
                 await connection.OpenAsync();
                 await using var command = connection.CreateCommand();
                 command.CommandText = $@"
-                    SELECT `model`
+                    SELECT `model`, `expires`
                     FROM `{AccessTable}`
                     WHERE `steamid` = @steamid
                       AND (`expires` = 0 OR `expires` > UNIX_TIMESTAMP())";
@@ -144,7 +124,7 @@ public partial class Plugin
                 while (await reader.ReadAsync())
                 {
                     if (!reader.IsDBNull(0))
-                        purchased.Add(reader.GetString(0));
+                        purchased[reader.GetString(0)] = reader.GetUInt64(1);
                 }
 
                 models = purchased;
@@ -154,20 +134,19 @@ public partial class Plugin
                 Logger.LogError(exception, "Failed to load emote access for SteamID {SteamId}.", steamId);
             }
 
-            var expiresAt = DateTime.UtcNow.AddSeconds(lifetime);
+            var refreshAfter = DateTimeOffset.UtcNow.AddSeconds(models == null ? AccessRetrySeconds : lifetime);
             if (!_pluginUnloading)
-                Server.NextWorldUpdate(() => CompleteAccessLoad(steamId, load, models, expiresAt));
+                Server.NextWorldUpdate(() => CompleteAccessLoad(steamId, load, models, refreshAfter));
         });
     }
 
-    private void CompleteAccessLoad(ulong steamId, object load, HashSet<string>? models, DateTime expiresAt)
+    private void CompleteAccessLoad(ulong steamId, object load, Dictionary<string, ulong>? models, DateTimeOffset refreshAfter)
     {
         if (_pluginUnloading || !_accessLoads.TryGetValue(steamId, out var current) || !ReferenceEquals(current, load))
             return;
 
         _accessLoads.Remove(steamId);
-        models ??= _accessCache.GetValueOrDefault(steamId)?.Models ?? new HashSet<string>(StringComparer.OrdinalIgnoreCase);
-        _accessCache[steamId] = new AccessCacheEntry(models, expiresAt);
+        _accessCache[steamId] = new AccessCacheEntry(models, refreshAfter);
 
         if (_pendingAccessActions.Remove(steamId, out var pending) &&
             pending.Player.IsValidPlayer() && pending.Player.SteamID == steamId)
@@ -180,7 +159,7 @@ public partial class Plugin
             return;
         ulong steamId = player.SteamID;
 
-        if (!_databaseAvailable || steamId == 0 || GetPurchasedModels(steamId) != null)
+        if (steamId == 0 || GetPurchasedModels(steamId) != null)
         {
             action();
             return;
@@ -194,16 +173,21 @@ public partial class Plugin
             _pendingAccessActions[steamId] = new PendingAccessAction(player, action);
     }
 
-    private HashSet<string>? GetPurchasedModels(ulong steamId)
+    private PurchasedModels? GetPurchasedModels(ulong steamId)
     {
-        if (!_databaseAvailable || steamId == 0)
+        if (steamId == 0)
             return null;
 
+        var now = DateTimeOffset.UtcNow;
         var cached = _accessCache.GetValueOrDefault(steamId);
-        if (cached == null || cached.ExpiresAt <= DateTime.UtcNow)
+        if (cached == null || cached.RefreshAfter <= now)
+        {
             LoadAccessAsync(steamId);
+            if (cached?.Models == null)
+                return null; // Wait for the first successful load or the retry after an outage.
+        }
 
-        return cached?.Models;
+        return new PurchasedModels(cached.Models ?? NoPurchases, (ulong)now.ToUnixTimeSeconds());
     }
 
     private bool HasPurchasedAccess(ulong steamId, Emote emote) =>

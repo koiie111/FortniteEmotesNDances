@@ -4,6 +4,10 @@ namespace FortniteEmotes;
 
 internal static class CatalogSearch
 {
+    internal static Emote? FindExact(List<Emote> catalog, string name, bool isEmote, Func<string, string> translate) =>
+        catalog.Find(entry => entry.IsEmote == isEmote && entry.Name.Equals(name, StringComparison.OrdinalIgnoreCase)) ??
+        catalog.Find(entry => entry.IsEmote == isEmote && translate(entry.Name).Equals(name, StringComparison.OrdinalIgnoreCase));
+
     internal static Emote? FindByToken(List<Emote> catalog, string name, bool isEmote, Func<string, string> translate)
     {
         string token = name.ToLower();
