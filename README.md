@@ -52,7 +52,7 @@ Configure the connection in `configs/plugins/FortniteEmotesNDances/FortniteEmote
 ## Installation
 - After installing all the dependencies, drag and drop this plugin's latest release under `addons/counterstrikesharp`
 - Open `cfg/multiaddonmanager/multiaddonmanager.cfg` and edit `mm_extra_addons` to add `3328582199`.
-- Restart server.
+- When upgrading, install the plugin and its matching shared `FortniteEmotesNDancesAPI` DLL from the same release. Restart the CS2 process to load the updated shared assembly.
 
 ## Model safety and overflow investigation
 

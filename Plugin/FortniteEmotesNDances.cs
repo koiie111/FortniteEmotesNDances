@@ -299,6 +299,7 @@ public partial class Plugin : BasePlugin, IPluginConfig<PluginConfig>
     public override void Unload(bool hotReload)
     {
         _pluginUnloading = true;
+        FortniteEmotesCapability.Detach(FortniteEmotesApi);
         _pendingAccessActions.Clear();
         base.Unload(hotReload);
 

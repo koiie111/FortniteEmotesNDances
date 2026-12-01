@@ -12,7 +12,7 @@ public partial class Plugin
     public void API_OnLoad()
     {
         FortniteEmotesApi = new FortniteEmotesApi(this);
-        Capabilities.RegisterPluginCapability(g_PluginCapability, () => FortniteEmotesApi);
+        FortniteEmotesCapability.Attach(g_PluginCapability, FortniteEmotesApi);
     }
 }
 
