@@ -22,54 +22,28 @@ public partial class Plugin
 {
     public class PlayerSettings
     {
-        public uint CloneModelIndex { get; set; } = 0;
-        public uint EmoteModelIndex { get; set; } = 0;
         public int PlayerAlpha { get; set; } = 255;
         public MoveType_t PlayerMoveType { get; set; } = MoveType_t.MOVETYPE_WALK;
-        public CDynamicProp? CameraProp { get; set; } = null;
-        public CDynamicProp? CloneProp { get; set; } = null;
-        public uint CameraPropIndex { get; set; } = 0;
         public DateTime Cooldown { get; set; } = DateTime.Now;
         public CSSTimer? Timer { get; set; } = null;
         public CSSTimer? DefaultAnimTimer { get; set; } = null;
         public CSSTimer? SoundTimer { get; set; } = null;
-        public bool IsDancing { get; set; } = false;
         public string CurrentSound { get; set; } = "";
-
-        public PlayerSettings()
-        {
-            CloneModelIndex = 0;
-            CloneProp = null;
-            EmoteModelIndex = 0;
-            PlayerAlpha = 255;
-            PlayerMoveType = MoveType_t.MOVETYPE_WALK;
-            CameraProp = null;
-            CameraPropIndex = 0;
-            Cooldown = DateTime.Now;
-            Timer = null;
-            DefaultAnimTimer = null;
-            SoundTimer = null;
-            IsDancing = false;
-            CurrentSound = "";
-        }
 
         public void Reset()
         {
-            CloneProp = null;
-            CloneModelIndex = 0;
-            EmoteModelIndex = 0;
             PlayerAlpha = 255;
             PlayerMoveType = MoveType_t.MOVETYPE_WALK;
-            CameraProp = null;
-            CameraPropIndex = 0;
-            IsDancing = false;
-            Timer?.Kill();
-            Timer = null;
-            DefaultAnimTimer?.Kill();
-            DefaultAnimTimer = null;
-            SoundTimer?.Kill();
-            SoundTimer = null;
+            CancelTimers();
             CurrentSound = "";
+        }
+
+        internal void CancelTimers()
+        {
+            Timer?.Kill();
+            DefaultAnimTimer?.Kill();
+            SoundTimer?.Kill();
+            Timer = DefaultAnimTimer = SoundTimer = null;
         }
     }
 
@@ -115,16 +89,17 @@ public partial class Plugin
             return false;
         }
 
-        if (!g_PlayerSettings.ContainsKey(steamID))
-            g_PlayerSettings[steamID] = new PlayerSettings();
+        if (!g_PlayerSettings.TryGetValue(steamID, out var settings))
+            g_PlayerSettings[steamID] = settings = new PlayerSettings();
 
         var now = DateTime.Now;
 
-        DebugLogs($"{target.PlayerName} cd: {g_PlayerSettings[steamID].Cooldown} > {now}");
+        if (Config.DebugLogs)
+            DebugLogs($"{target.PlayerName} cd: {settings.Cooldown} > {now}");
 
-        if (g_PlayerSettings[steamID].Cooldown > now && player == null)
+        if (settings.Cooldown > now && player == null)
         {
-            error = $" {Localizer.ForPlayer(player, "emote.prefix")} {Localizer.ForPlayer(player, "emote.cooldowncheck", (int)(g_PlayerSettings[steamID].Cooldown - now).TotalSeconds)}";
+            error = $" {Localizer.ForPlayer(player, "emote.prefix")} {Localizer.ForPlayer(player, "emote.cooldowncheck", (int)(settings.Cooldown - now).TotalSeconds)}";
             return false;
         }
 
@@ -144,6 +119,7 @@ public partial class Plugin
 
         // DebugLogs($"GroundEntity Info: {(target.PlayerPawn.Value.GroundEntity == null ? "null" : "not-null")} | {target.PlayerPawn.Value.GroundEntity?.IsValid ?? false} | {target.PlayerPawn.Value.GroundEntity?.Index ?? 1337420}");
 
+        uint pawnHandle = target.PlayerPawn.Raw;
         var result = FortniteEmotesApi.InvokeOnPlayerEmote(target, emote);
         if (result == HookResult.Handled || result == HookResult.Stop)
         {
@@ -175,12 +151,15 @@ public partial class Plugin
             return false;
         }
 
-        if (g_PlayerSettings[steamID].IsDancing)
+        if (_pluginUnloading || !target.IsValidPlayer() || target.PlayerPawn.Raw != pawnHandle ||
+            !target.PlayerPawn.IsValidPawnAlive())
+            return false;
+
+        if (_activeBySteamId.TryGetValue(steamID, out var previous))
         {
             DebugLogs("Player already dancing, stopping emote");
-            StopEmote(target);
+            StopActiveEmote(previous);
         }
-
         var prop = Utilities.CreateEntityByName<CDynamicProp>("prop_dynamic");
 
         if (prop == null || prop.Entity == null || prop.Entity.Handle == IntPtr.Zero || !prop.IsValid)
@@ -208,78 +187,70 @@ public partial class Plugin
         prop.Teleport((Vector3)target.PlayerPawn.Value.AbsOrigin, (Vector3)target.PlayerPawn.Value.AbsRotation);
         prop.UseAnimGraph = false;
 
-        var cloneprop = CreateClone(target, prop, propName);
-        g_PlayerSettings[steamID].CloneModelIndex = cloneprop?.Index ?? 0;
-        g_PlayerSettings[steamID].CloneProp = prop;
-
-        // SetPlayerWeaponInvisible(target);
+        var session = new ActiveEmote(target, settings, prop);
+        session.Clone = CreateClone(target, prop, propName, settings);
+        if (session.Clone != null)
+        {
+            settings.PlayerAlpha = target.PlayerPawn.Value!.Render.A;
+            Server.NextWorldUpdate(() =>
+            {
+                var pawn = GetCurrentSessionPawn(session);
+                if (IsAlive(pawn))
+                    SetPawnInvisible(pawn!);
+            });
+        }
 
         ClearPlayerWeapons(target);
 
-        g_PlayerSettings[steamID].EmoteModelIndex = prop.Index;
-
         Server.NextWorldUpdate(() =>
         {
-            if (!prop.IsValid || !target.IsValidPlayer() || !target.PlayerPawn.IsValidPawnAlive() ||
-                !g_PlayerSettings.TryGetValue(steamID, out var current) || !current.IsDancing ||
-                current.CloneProp != prop) return;
+            if (!prop.IsValid || !IsAlive(GetCurrentSessionPawn(session)))
+                return;
 
             if (!IsModelAvailable(emoteModel))
             {
-                StopEmote(target);
+                StopActiveEmote(session);
                 target.PrintToChat($" {Localizer.ForPlayer(target, "emote.prefix")} {Localizer.ForPlayer(target, "emote.modelmissing")}");
                 return;
             }
 
             prop.SetModel(emoteModel);
-
             prop.AcceptInput("SetAnimation", value: animationName);
         });
 
+        bool useAnimationOutput = false;
         if (!string.IsNullOrEmpty(emote.DefaultAnimationName))
         {
             if (emote.SetToDefaultAnimationDuration > 0)
             {
-                g_PlayerSettings[steamID].DefaultAnimTimer?.Kill();
-                g_PlayerSettings[steamID].DefaultAnimTimer = AddTimer(emote.SetToDefaultAnimationDuration, () =>
+                settings.DefaultAnimTimer = AddTimer(emote.SetToDefaultAnimationDuration, () =>
                 {
-                    if (!target.IsValidPlayer() || !prop.IsValid ||
-                        !g_PlayerSettings.TryGetValue(steamID, out var current) ||
-                        !current.IsDancing || current.CloneProp != prop)
-                    {
+                    if (!prop.IsValid || !IsAlive(GetCurrentSessionPawn(session)))
                         return;
-                    }
 
+                    settings.DefaultAnimTimer = null;
                     prop.AcceptInput("SetAnimation", value: emote.DefaultAnimationName);
 
-                    if (emote.AnimationDuration > 0)
-                    {
-                        g_PlayerSettings[steamID].Timer?.Kill();
-                        g_PlayerSettings[steamID].Timer = AddTimer(emote.AnimationDuration, () => StopEmote(target), TimerFlags.STOP_ON_MAPCHANGE);
-                    }
+                    if (session.Node != null && emote.AnimationDuration > 0)
+                        ScheduleStop(session, emote.AnimationDuration);
                 }, TimerFlags.STOP_ON_MAPCHANGE);
             }
             else
             {
-                HookSingleEntityOutput(prop, "OnAnimationDone", EndAnimation);
+                useAnimationOutput = true;
             }
         }
         else if (emote.AnimationDuration > 0)
         {
-            g_PlayerSettings[steamID].Timer?.Kill();
-            g_PlayerSettings[steamID].Timer = AddTimer(emote.AnimationDuration, () => StopEmote(target), TimerFlags.STOP_ON_MAPCHANGE);
+            ScheduleStop(session, emote.AnimationDuration);
         }
         else
         {
-            HookSingleEntityOutput(prop, "OnAnimationDone", EndAnimation);
-            // HookSingleEntityOutput(prop, "OnAnimationLoopCycleDone", Test);
-            // HookSingleEntityOutput(prop, "OnAnimationReachedEnd", Test);
+            useAnimationOutput = true;
         }
 
-        g_PlayerSettings[steamID].CameraProp = SetCam(target);
-        g_PlayerSettings[steamID].CameraPropIndex = g_PlayerSettings[steamID].CameraProp?.Index ?? 0;
-
-        g_PlayerSettings[steamID].IsDancing = true;
+        session.Camera = SetCam(session);
+        ActivateEmote(session, useAnimationOutput);
 
         if (player == null)
         {
@@ -288,8 +259,8 @@ public partial class Plugin
             {
                 cdTime = 0.1f;
             }
-            g_PlayerSettings[steamID].Cooldown = now.AddSeconds(cdTime);
-            DebugLogs($"{target.PlayerName} added cd: {cdTime}s");
+            settings.Cooldown = now.AddSeconds(cdTime);
+            if (Config.DebugLogs) DebugLogs($"{target.PlayerName} added cd: {cdTime}s");
         }
 
         string emoteName = $"{Localizer.ForPlayer(target, $"{emote.Name}")}";
@@ -298,33 +269,40 @@ public partial class Plugin
 
         if (Config.SoundModuleEnabled)
         {
-            g_PlayerSettings[steamID].SoundTimer?.Kill();
             if (!string.IsNullOrEmpty(emote.Sound))
             {
-                DebugLogs("SoundPlayed: " + emote.Sound);
+                if (Config.DebugLogs) DebugLogs("SoundPlayed: " + emote.Sound);
                 EmitSound(target, emote.Sound, emote.SoundVolume);
                 if (float.IsFinite(emote.LoopSoundAfterSeconds) && emote.LoopSoundAfterSeconds > 0)
                 {
-                    CSSTimer? soundTimer = null;
-                    soundTimer = AddTimer(Math.Max(0.25f, emote.LoopSoundAfterSeconds), () =>
+                    settings.SoundTimer = AddTimer(Math.Max(0.25f, emote.LoopSoundAfterSeconds), () =>
                     {
-                        if (!target.IsValidPlayer() || !prop.IsValid ||
-                            !g_PlayerSettings.TryGetValue(steamID, out var current) ||
-                            !current.IsDancing || current.CloneProp != prop)
+                        if (!prop.IsValid || !IsAlive(GetCurrentSessionPawn(session)))
                         {
-                            soundTimer?.Kill();
+                            StopActiveEmote(session);
                             return;
                         }
 
-                        DebugLogs("SoundPlayed: " + emote.Sound);
+                        if (Config.DebugLogs) DebugLogs("SoundPlayed: " + emote.Sound);
                         EmitSound(target, emote.Sound, emote.SoundVolume);
                     }, TimerFlags.REPEAT | TimerFlags.STOP_ON_MAPCHANGE);
-                    g_PlayerSettings[steamID].SoundTimer = soundTimer;
                 }
             }
         }
 
         return true;
+    }
+
+    private void ScheduleStop(ActiveEmote session, float delay)
+    {
+        session.Settings.Timer = AddTimer(delay, () =>
+        {
+            if (session.Node == null || _pluginUnloading)
+                return;
+
+            session.Settings.Timer = null;
+            StopActiveEmote(session);
+        }, TimerFlags.STOP_ON_MAPCHANGE);
     }
 
     private bool HasPermision(CCSPlayerController player, List<string> permissions)
@@ -351,12 +329,12 @@ public partial class Plugin
         return bAccess;
     }
 
-    private CDynamicProp? CreateClone(CCSPlayerController player, CDynamicProp prop, string propName)
+    private CDynamicProp? CreateClone(CCSPlayerController player, CDynamicProp prop, string propName, PlayerSettings settings)
     {
         string model = player.PlayerPawn.Value?.GetModel() ?? string.Empty;
         ulong meshgroupmask = player.PlayerPawn.Value?.GetMeshGroup() ?? 0;
 
-        DebugLogs("Model: " + model);
+        if (Config.DebugLogs) DebugLogs("Model: " + model);
 
         if (string.IsNullOrEmpty(model))
         {
@@ -385,64 +363,30 @@ public partial class Plugin
 
         clone.AcceptInput("FollowEntity", prop, prop, propName);
 
-        var steamID = player.SteamID;
-
         if (Config.EmoteFreezePlayer)
         {
-            if (g_PlayerSettings.ContainsKey(steamID))
-                g_PlayerSettings[steamID].PlayerMoveType = Config.EmoteMenuType == 2 && Menu.GetMenus(player) != null && Menu.GetMenus(player)?.Count > 0 ? MoveType_t.MOVETYPE_WALK : player.PlayerPawn.Value.ActualMoveType;
+            settings.PlayerMoveType = HasKitsuneMenu(player) ? MoveType_t.MOVETYPE_WALK : player.PlayerPawn.Value.ActualMoveType;
             SetPlayerMoveType(player, MoveType_t.MOVETYPE_OBSOLETE);
         }
 
         clone.Render = Color.FromArgb(255, 255, 255, 255);
         Utilities.SetStateChanged(clone, "CBaseModelEntity", "m_clrRender");
 
-        Server.NextWorldUpdate(() =>
-        {
-            if (!g_PlayerSettings.ContainsKey(steamID)) return;
-            if (!g_PlayerSettings[steamID].IsDancing) return;
-
-            g_PlayerSettings[steamID].PlayerAlpha = player.PlayerPawn.Value!.Render.A;
-            SetPlayerInvisible(player);
-        });
         return clone;
     }
 
     public HookResult EndAnimation(CEntityIOOutput output, string name, CEntityInstance activator, CEntityInstance caller, CVariant value, float delay)
     {
-        if (caller == null || !caller.IsValid) return HookResult.Continue;
-
-        DebugLogs("OnAnimationDone");
-
-        foreach (var player in g_PlayerSettings)
-        {
-            if (player.Value.EmoteModelIndex == caller.Index)
-            {
-                var play = Utilities.GetPlayerFromSteamId(player.Key);
-                if (play != null && play.IsValidPlayer())
-                {
-                    StopEmote(play);
-                }
-                else
-                {
-                    caller.Remove();
-                }
-                break;
-            }
-        }
+        if (_animationOutputs.Count != 0 && caller != null &&
+            _animationOutputs.TryGetValue(caller.EntityHandle.Raw, out var session) && caller.IsValid)
+            StopActiveEmote(session);
 
         return HookResult.Continue;
     }
 
-    public bool IsDancing(CCSPlayerController player)
-    {
-        if (!player.IsValidPlayer())
-            return false;
-
-        var steamID = player.SteamID;
-
-        return g_PlayerSettings.ContainsKey(steamID) && g_PlayerSettings[steamID].IsDancing;
-    }
+    public bool IsDancing(CCSPlayerController player) =>
+        player.IsValidPlayer() && _activeBySteamId.TryGetValue(player.SteamID, out var session) &&
+        session.Owns(player);
 
     public bool IsReadyForDancing(CCSPlayerController player)
     {
@@ -483,10 +427,7 @@ public partial class Plugin
         if (!g_PlayerSettings.ContainsKey(steamID))
             g_PlayerSettings[steamID] = new PlayerSettings();
 
-        if (g_PlayerSettings[steamID].IsDancing)
-            return false;
-
-        return true;
+        return !_activeBySteamId.TryGetValue(steamID, out var session) || !session.Owns(player);
     }
 
     public List<Emote> GetDanceList()
@@ -501,20 +442,8 @@ public partial class Plugin
 
     public void StopAllEmotes()
     {
-        foreach (var player in Utilities.GetPlayers().Where(p => !p.IsHLTV && !p.IsBot && p.PawnIsAlive))
-        {
-            var steamID = player.SteamID;
-
-            if (!g_PlayerSettings.ContainsKey(steamID))
-            {
-                continue;
-            }
-
-            if (g_PlayerSettings[steamID].IsDancing)
-            {
-                StopEmote(player);
-            }
-        }
+        while (_activeEmotes.First is { } node)
+            StopActiveEmote(node.Value);
     }
 
     public void StopEmote(CCSPlayerController player, bool force = false)
@@ -522,98 +451,69 @@ public partial class Plugin
         if (!player.IsValidPlayer())
             return;
 
-        DebugLogs("StopEmote");
+        if (_activeBySteamId.TryGetValue(player.SteamID, out var session) && session.Owns(player))
+        {
+            StopActiveEmote(session);
+        }
+        else if (force && g_PlayerSettings.TryGetValue(player.SteamID, out var settings))
+        {
+            RestorePlayerAfterEmote(player, settings, null);
+        }
+    }
 
-        var steamID = player.SteamID;
-
-        if (!g_PlayerSettings.TryGetValue(steamID, out var settings))
+    private void StopActiveEmote(ActiveEmote session)
+    {
+        if (session.Node == null)
             return;
 
-        if (!g_PlayerSettings[steamID].IsDancing && !force)
-            return;
-
-        g_PlayerSettings[steamID].IsDancing = false;
-
-        if (g_PlayerSettings[steamID].Timer != null)
+        DeactivateEmote(session);
+        var settings = session.Settings;
+        settings.CancelTimers();
+        var pawn = GetSessionPawn(session);
+        try
         {
-            g_PlayerSettings[steamID].Timer?.Kill();
-        }
-        if (g_PlayerSettings[steamID].SoundTimer != null)
-        {
-            g_PlayerSettings[steamID].SoundTimer?.Kill();
-        }
-        if (g_PlayerSettings[steamID].DefaultAnimTimer != null)
-        {
-            g_PlayerSettings[steamID].DefaultAnimTimer?.Kill();
-        }
-        g_PlayerSettings[steamID].Timer = null;
-        g_PlayerSettings[steamID].SoundTimer = null;
-        g_PlayerSettings[steamID].DefaultAnimTimer = null;
-
-        if (Config.SoundModuleEnabled)
-        {
-            if (!string.IsNullOrEmpty(g_PlayerSettings[steamID].CurrentSound))
+            if (pawn is { IsValid: true })
             {
-                player.StopSound(g_PlayerSettings[steamID].CurrentSound);
-                g_PlayerSettings[steamID].CurrentSound = "";
+                if (settings.CurrentSound.Length != 0)
+                    session.Player.StopSound(settings.CurrentSound);
+
+                RestorePlayerAfterEmote(session.Player, settings, session.Camera?.EntityHandle.Raw);
             }
         }
+        finally
+        {
+            playerWeapons.Remove(session.Slot);
+            playerItems.Remove(session.Slot);
+            g_GloveSnapshots.Remove(session.SteamId);
+            EmitSoundExtension.ForgetPlayer(session.Player);
+            settings.Reset();
+            if (session.Clone is { IsValid: true }) session.Clone.Remove();
+            if (session.Camera is { IsValid: true }) session.Camera.Remove();
+            if (session.Animation.IsValid) session.Animation.Remove();
+        }
+    }
 
-        ResetCam(player);
-
-        // SetPlayerWeaponVisible(player);
-
+    private void RestorePlayerAfterEmote(CCSPlayerController player, PlayerSettings settings, uint? oldCamera)
+    {
+        ResetCam(player, oldCamera);
         GivePlayerWeaponsBack(player);
-
         SetPlayerVisible(player);
 
-        if (g_PlayerSettings.ContainsKey(steamID)
-            && (Config.EmoteMenuType != 2 || (Config.EmoteMenuType == 2 && (Menu.GetMenus(player) == null || Menu.GetMenus(player)?.Count <= 0)))
-            && player.PlayerPawn.IsValidPawnAlive()
-            && g_PlayerSettings[steamID].PlayerMoveType != player.PlayerPawn.Value!.ActualMoveType)
-            SetPlayerMoveType(player, g_PlayerSettings[steamID].PlayerMoveType);
+        if (!HasKitsuneMenu(player) && player.PlayerPawn.IsValidPawnAlive() &&
+            settings.PlayerMoveType != player.PlayerPawn.Value!.ActualMoveType)
+            SetPlayerMoveType(player, settings.PlayerMoveType);
 
         RestorePlayerGloves(player);
 
         var activeWeapon = player.PlayerPawn.Value?.WeaponServices?.ActiveWeapon.Value;
-
-        if (activeWeapon != null && activeWeapon.IsValid)
+        if (activeWeapon is { IsValid: true })
         {
             activeWeapon.NextPrimaryAttackTick = -1;
             Utilities.SetStateChanged(activeWeapon, "CBasePlayerWeapon", "m_nNextPrimaryAttackTick");
             activeWeapon.NextSecondaryAttackTick = -1;
             Utilities.SetStateChanged(activeWeapon, "CBasePlayerWeapon", "m_nNextSecondaryAttackTick");
         }
-
-        g_PlayerSettings[steamID].PlayerAlpha = 255;
-        g_PlayerSettings[steamID].PlayerMoveType = MoveType_t.MOVETYPE_WALK;
-        g_PlayerSettings[steamID].CameraProp = null;
-        g_PlayerSettings[steamID].CloneProp = null;
-
-        RemoveEmoteEntities(settings);
-        g_PlayerSettings[steamID].EmoteModelIndex = 0;
-        g_PlayerSettings[steamID].CloneModelIndex = 0;
-        g_PlayerSettings[steamID].CameraPropIndex = 0;
     }
-
-    private static void RemoveEmoteEntities(PlayerSettings settings)
-    {
-        foreach (var index in new[] { settings.EmoteModelIndex, settings.CloneModelIndex, settings.CameraPropIndex })
-        {
-            if (index == 0)
-                continue;
-
-            var entity = Utilities.GetEntityFromIndex<CDynamicProp>((int)index);
-            if (entity != null && entity.IsValid && entity.DesignerName == "prop_dynamic")
-                entity.Remove();
-        }
-    }
-
-    private int GetPlayerSpeed(CCSPlayerController player)
-    {
-        return (int)Math.Round(player.PlayerPawn.Value!.AbsVelocity.Length2D());
-    }
-
 
     private static void SetCollision(CBaseEntity entity, CollisionGroup collisionGroup, SolidType_t solidType, byte solidFlags)
     {
@@ -641,8 +541,9 @@ public partial class Plugin
         return new VirtualFunctionVoid<nint>(handle, _collisionRulesChangedOffset);
     }
 
-    private CDynamicProp? SetCam(CCSPlayerController player)
+    private CDynamicProp? SetCam(ActiveEmote session)
     {
+        var player = session.Player;
         if (!player.IsValidPlayer() || !player.PlayerPawn.IsValidPawnAlive() || player.AbsOrigin == null || player.PlayerPawn.Value!.CameraServices == null)
             return null;
 
@@ -669,44 +570,42 @@ public partial class Plugin
 
         Server.NextWorldUpdate(() =>
         {
-            if (prop.IsValid && player.IsValid && player.Connected == PlayerConnectedState.Connected)
-            {
-                var steamID = player.SteamID;
-                if (!g_PlayerSettings.ContainsKey(steamID))
-                {
-                    return;
-                }
+            var pawn = GetCurrentSessionPawn(session);
+            if (!prop.IsValid || !IsAlive(pawn) || pawn!.CameraServices is not { } cameraServices)
+                return;
 
-                if (!g_PlayerSettings[steamID].IsDancing)
-                {
-                    return;
-                }
-
-                prop.Teleport(CalculatePositionInFront(player, -110, 90), (Vector3)player.PlayerPawn.Value.V_angle);
-
-                player.PlayerPawn.Value.CameraServices.ViewEntity.Raw = prop.EntityHandle.Raw;
-
-                Utilities.SetStateChanged(player.PlayerPawn.Value, "CBasePlayerPawn", "m_pCameraServices");
-            }
-
+            prop.Teleport(CalculatePositionInFront(pawn, -110, 90), (Vector3)pawn.V_angle);
+            cameraServices.ViewEntity.Raw = prop.EntityHandle.Raw;
+            Utilities.SetStateChanged(pawn, "CBasePlayerPawn", "m_pCameraServices");
         });
 
         return prop;
     }
 
-    public void ResetCam(CCSPlayerController player)
+    public void ResetCam(CCSPlayerController player) => ResetCam(player, null);
+
+    private void ResetCam(CCSPlayerController player, uint? oldCamera)
     {
-        if (!player.IsValidPlayer() || !player.PlayerPawn.IsValidPawnAlive() || player.AbsOrigin == null || player.PlayerPawn.Value!.CameraServices == null)
+        if (!player.IsValidPlayer() || !player.PlayerPawn.IsValidPawnAlive() || player.AbsOrigin == null ||
+            player.PlayerPawn.Value!.CameraServices == null)
             return;
 
+        uint pawnHandle = player.PlayerPawn.Raw;
+        ulong steamId = player.SteamID;
+        int map = _mapGeneration;
         Server.NextWorldUpdate(() =>
         {
-            if (player.IsValid && player.Connected == PlayerConnectedState.Connected)
-            {
-                player.PlayerPawn.Value.CameraServices.ViewEntity.Raw = uint.MaxValue;
+            if (_mapGeneration != map || !player.IsValidPlayer() || player.SteamID != steamId ||
+                player.PlayerPawn.Raw != pawnHandle || player.PlayerPawn.Value is not { IsValid: true } pawn ||
+                pawn.CameraServices is not { } cameraServices)
+                return;
 
-                Utilities.SetStateChanged(player.PlayerPawn.Value, "CBasePlayerPawn", "m_pCameraServices");
-            }
+            if (oldCamera.HasValue ? cameraServices.ViewEntity.Raw != oldCamera.Value :
+                _activeBySteamId.ContainsKey(steamId))
+                return;
+
+            cameraServices.ViewEntity.Raw = uint.MaxValue;
+            Utilities.SetStateChanged(pawn, "CBasePlayerPawn", "m_pCameraServices");
         });
     }
 
@@ -770,11 +669,18 @@ public partial class Plugin
         if (!player.IsValidPlayer() || !player.PlayerPawn.IsValidPawnAlive())
             return;
 
-        if (player.PlayerPawn.Value!.Render == Color.FromArgb(0, 255, 255, 255))
+        SetPawnInvisible(player.PlayerPawn.Value!);
+    }
+
+    private static readonly Color InvisibleColor = Color.FromArgb(0, 255, 255, 255);
+
+    private static void SetPawnInvisible(CCSPlayerPawn pawn)
+    {
+        if (pawn.Render == InvisibleColor)
             return;
 
-        player.PlayerPawn.Value.Render = Color.FromArgb(0, 255, 255, 255);
-        Utilities.SetStateChanged(player.PlayerPawn.Value, "CBaseModelEntity", "m_clrRender");
+        pawn.Render = InvisibleColor;
+        Utilities.SetStateChanged(pawn, "CBaseModelEntity", "m_clrRender");
     }
 
     public void SetPlayerVisible(CCSPlayerController player)
@@ -1019,7 +925,7 @@ public partial class Plugin
 
     private class GloveSnapshot
     {
-        public uint PawnIndex { get; init; }
+        public uint PawnHandle { get; init; }
         public ushort ItemDefinitionIndex { get; init; }
         public List<(ushort Index, float Value)> DynamicAttributes { get; init; } = new();
         public List<(ushort Index, float Value)> StaticAttributes { get; init; } = new();
@@ -1118,14 +1024,14 @@ public partial class Plugin
 
             var snapshot = new GloveSnapshot
             {
-                PawnIndex = pawn.Index,
+                PawnHandle = pawn.EntityHandle.Raw,
                 ItemDefinitionIndex = item.ItemDefinitionIndex,
                 DynamicAttributes = dynamicAttributes,
                 StaticAttributes = staticAttributes,
             };
 
             // Keep an older snapshot if gloves are still cleared by us on the same pawn
-            if (!snapshot.HasAttributes && g_GloveSnapshots.TryGetValue(player.SteamID, out var existing) && existing.PawnIndex == pawn.Index)
+            if (!snapshot.HasAttributes && g_GloveSnapshots.TryGetValue(player.SteamID, out var existing) && existing.PawnHandle == pawn.EntityHandle.Raw)
                 snapshot = existing;
 
             // Clearing custom gloves is only safe when we are able to give them back
@@ -1157,7 +1063,7 @@ public partial class Plugin
                 return;
 
             var pawn = player.PlayerPawn.Value;
-            if (pawn == null || pawn.Index != snapshot.PawnIndex)
+            if (pawn == null || pawn.EntityHandle.Raw != snapshot.PawnHandle)
                 return;
 
             CEconItemView item = pawn.EconGloves;
@@ -1211,106 +1117,88 @@ public partial class Plugin
 
     public static void UpdateCamera(CDynamicProp cameraProp, CCSPlayerController target, bool blockcamera = true)
     {
-        if (target.IsValidPlayer() && target.PlayerPawn.IsValidPawnAlive() && target.AbsOrigin != null)
-        {
-            Vector3 positionBehind = blockcamera ? CalculateSafeCameraPosition(target, 110f, 75f) : CalculatePositionInFront(target, -110f, 75f);
-            Vector3 position = Lerp(GetPosition(cameraProp), positionBehind, blockcamera ? 0.3f : 0.1f);
-            cameraProp.Teleport(position, (Vector3)target.PlayerPawn.Value!.V_angle);
-        }
+        if (target.IsValidPlayer() && target.PlayerPawn.IsValidPawnAlive())
+            UpdatePlayerCamera(cameraProp, target, target.PlayerPawn.Value!, blockcamera);
+    }
+
+    private static void UpdatePlayerCamera(CDynamicProp cameraProp, CCSPlayerController player, CCSPlayerPawn pawn, bool blockCamera)
+    {
+        if (player.AbsOrigin == null || pawn.AbsOrigin is not { } origin || cameraProp.AbsOrigin is not { } cameraOrigin)
+            return;
+
+        Vector3 angles = (Vector3)pawn.V_angle;
+        Vector3 positionBehind = blockCamera
+            ? CalculateSafeCameraPosition((Vector3)origin, angles.Y, 110f, 75f)
+            : CalculatePositionInFront((Vector3)origin, pawn.EyeAngles!.Y, -110f, 75f);
+        cameraProp.Teleport(Lerp((Vector3)cameraOrigin, positionBehind, blockCamera ? 0.3f : 0.1f), angles);
     }
 
     public static void UpdateAnimProp(CDynamicProp animProp, CCSPlayerController target)
     {
-        if (target.IsValidPlayer() && target.PlayerPawn.IsValidPawnAlive()
-        && target.PlayerPawn.Value!.AbsOrigin != null && target.PlayerPawn.Value.AbsRotation != null)
-        {
-            animProp.Teleport((Vector3)target.PlayerPawn.Value.AbsOrigin, (Vector3)target.PlayerPawn.Value.AbsRotation);
-        }
+        if (target.IsValidPlayer() && target.PlayerPawn.IsValidPawnAlive())
+            UpdateAnimationPosition(animProp, target.PlayerPawn.Value!);
     }
 
-    public static Vector3 CalculatePositionInFront(CCSPlayerController player, float offSetXY, float offSetZ = 0)
+    private static void UpdateAnimationPosition(CDynamicProp animProp, CCSPlayerPawn pawn)
     {
-        var pawn = player.PlayerPawn.Value;
-        // Extract yaw angle from player's rotation QAngle
-        float yawAngle = pawn!.EyeAngles!.Y;
+        if (pawn.AbsOrigin is { } origin && pawn.AbsRotation is { } rotation)
+            animProp.Teleport((Vector3)origin, (Vector3)rotation);
+    }
 
-        // Convert yaw angle from degrees to radians
-        float yawAngleRadians = (float)(yawAngle * Math.PI / 180.0);
+    public static Vector3 CalculatePositionInFront(CCSPlayerController player, float offSetXY, float offSetZ = 0) =>
+        CalculatePositionInFront(player.PlayerPawn.Value!, offSetXY, offSetZ);
 
-        // Calculate offsets in x and y directions
-        float offsetX = offSetXY * (float)Math.Cos(yawAngleRadians);
-        float offsetY = offSetXY * (float)Math.Sin(yawAngleRadians);
+    private static Vector3 CalculatePositionInFront(CCSPlayerPawn pawn, float offsetXY, float offsetZ) =>
+        CalculatePositionInFront((Vector3)pawn.AbsOrigin!, pawn.EyeAngles!.Y, offsetXY, offsetZ);
 
-        // Calculate position in front of the player
-        var positionInFront = new Vector3
-        {
-            X = pawn!.AbsOrigin!.X + offsetX,
-            Y = pawn!.AbsOrigin!.Y + offsetY,
-            Z = pawn!.AbsOrigin!.Z + offSetZ
-        };
-
-        return positionInFront;
+    private static Vector3 CalculatePositionInFront(Vector3 origin, float yaw, float offsetXY, float offsetZ)
+    {
+        float radians = (float)(yaw * Math.PI / 180.0);
+        return new Vector3(
+            origin.X + offsetXY * (float)Math.Cos(radians),
+            origin.Y + offsetXY * (float)Math.Sin(radians),
+            origin.Z + offsetZ);
     }
 
     public static readonly Vector __eyePos = new();
     public static readonly Vector __camPos = new();
 
-    public static Vector3 CalculateSafeCameraPosition(
-        CCSPlayerController player,
-        float desiredDistance,
-        float verticalOffset
-    )
+    public static Vector3 CalculateSafeCameraPosition(CCSPlayerController player, float desiredDistance, float verticalOffset)
     {
-        if (player.PlayerPawn?.Value?.AbsOrigin == null)
-            return new Vector3(0, 0, 0);
-
         var pawn = player.PlayerPawn.Value;
-        Vector3 pawnPos = (Vector3)pawn.AbsOrigin;
+        return pawn?.AbsOrigin is { } origin
+            ? CalculateSafeCameraPosition((Vector3)origin, pawn.V_angle.Y, desiredDistance, verticalOffset)
+            : Vector3.Zero;
+    }
 
-        float yawRadians = pawn.V_angle.Y * (float)Math.PI / 180f;
+    private static Vector3 CalculateSafeCameraPosition(Vector3 pawnPosition, float yaw, float desiredDistance, float verticalOffset)
+    {
+        float yawRadians = yaw * (float)Math.PI / 180f;
         var backwardDir = new Vector3(-MathF.Cos(yawRadians), -MathF.Sin(yawRadians), 0);
-        var eyePos = pawnPos + new Vector3(0, 0, verticalOffset);
+        var eyePos = pawnPosition + new Vector3(0, 0, verticalOffset);
         var targetCamPos = eyePos + backwardDir * desiredDistance;
 
         __camPos.X = targetCamPos.X;
         __camPos.Y = targetCamPos.Y;
         __camPos.Z = targetCamPos.Z;
-
         __eyePos.X = eyePos.X;
         __eyePos.Y = eyePos.Y;
         __eyePos.Z = eyePos.Z;
 
-        Vector3 finalPos = targetCamPos;
+        var result = Trace.TraceEndShape(__eyePos, __camPos, null, CameraTraceOptions);
+        if (!result.DidHit())
+            return targetCamPos;
 
-        var result = Trace.TraceEndShape(__eyePos, __camPos, null, GetTraceOptions());
-
-        // Server.PrintToChatAll($"RayTrace: Fraction: {result.Fraction} | DidHit: {result.DidHit()}");
-
-        if (result.DidHit())
-        {
-            var hitVec = result.EndPos;
-            float distanceToWall = (hitVec - __eyePos).Length();
-            float clampedDistance = Math.Clamp(distanceToWall - 10f, 10f, desiredDistance);
-            finalPos = eyePos + backwardDir * clampedDistance;
-        }
-
-        return finalPos;
+        float distanceToWall = ((Vector3)result.EndPos - eyePos).Length();
+        float clampedDistance = Math.Clamp(distanceToWall - 10f, 10f, desiredDistance);
+        return eyePos + backwardDir * clampedDistance;
     }
 
-    private static readonly Contents OcclusionTraceMask =
-        Contents.PhysicsProp |
-        Contents.BlockLos |
-        Contents.WorldGeometry |
-        Contents.CsgoOpaque;
-
-    private static TraceOptions GetTraceOptions()
+    private static readonly TraceOptions CameraTraceOptions = new()
     {
-        return new TraceOptions
-        {
-            InteractsAs = Contents.Solid,
-            InteractsWith = OcclusionTraceMask,
-        };
-    }
+        InteractsAs = Contents.Solid,
+        InteractsWith = Contents.PhysicsProp | Contents.BlockLos | Contents.WorldGeometry | Contents.CsgoOpaque,
+    };
 
     public static Vector3 GetPosition(CDynamicProp prop)
     {
@@ -1471,23 +1359,24 @@ internal static class CHandleCBasePlayerWeaponEx
 public static class EmitSoundExtension
 {
     // player -> soundName -> guid
-    private static Dictionary<CCSPlayerController, Dictionary<string, uint>> _playerSounds = new();
+    private static readonly Dictionary<uint, Dictionary<string, uint>> _playerSounds = new();
 
     public static void ClearSounds()
     {
-        _playerSounds = new();
+        _playerSounds.Clear();
     }
+
+    internal static void ForgetPlayer(CCSPlayerController player) => _playerSounds.Remove(player.EntityHandle.Raw);
 
     public static void EmitEmoteSound(this CCSPlayerController player, string soundName, float volume = 1f)
     {
         var guid = player.EmitSound(soundName, volume: volume);
 
-        if (!_playerSounds.ContainsKey(player))
-        {
-            _playerSounds[player] = new Dictionary<string, uint>();
-        }
+        uint handle = player.EntityHandle.Raw;
+        if (!_playerSounds.TryGetValue(handle, out var sounds))
+            _playerSounds[handle] = sounds = new Dictionary<string, uint>();
 
-        _playerSounds[player][soundName] = guid;
+        sounds[soundName] = guid;
     }
 
     public static void StopSound(this CCSPlayerController player, string soundName)
@@ -1497,7 +1386,7 @@ public static class EmitSoundExtension
             throw new ArgumentException("Player is not valid.");
         }
 
-        if (_playerSounds.TryGetValue(player, out var soundMap) && soundMap.TryGetValue(soundName, out var guid))
+        if (_playerSounds.TryGetValue(player.EntityHandle.Raw, out var soundMap) && soundMap.TryGetValue(soundName, out var guid))
         {
             // GE_SosStopSoundEvent
             UserMessage message = UserMessage.FromId(209);
