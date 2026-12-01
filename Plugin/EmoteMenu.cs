@@ -27,8 +27,7 @@ public partial class Plugin
         string title = isDance ? Localizer.ForPlayer(player, "emote.dancemenutitle") : Localizer.ForPlayer(player, "emote.emotemenutitle");
 
         List<MenuItem> items = [];
-        var emoteMap = new Dictionary<int, string>();
-        int i = 0;
+        var emoteMap = new List<Emote>();
 
         var purchased = GetPurchasedModels(player.SteamID);
         foreach (var emote in Config.EmoteDances)
@@ -43,7 +42,7 @@ public partial class Plugin
 
             string label = Localizer.ForPlayer(player, emote.Name);
             items.Add(new MenuItem(MenuItemType.Button, [new MenuValue(label)]));
-            emoteMap[i++] = label;
+            emoteMap.Add(emote);
         }
 
         if (items.Count == 0)
@@ -56,20 +55,8 @@ public partial class Plugin
         {
             if (selected == null) return;
 
-            if (buttons == MenuButtons.Select && emoteMap.TryGetValue(menu.Option, out var emoteSelected))
-            {
-                var emote = GetEmoteByName(emoteSelected, !isDance);
-
-                if (emote == null)
-                    return;
-
-                string error = "";
-                if (!PlayEmote(player, emote, ref error))
-                {
-                    if (!string.IsNullOrEmpty(error))
-                        player.PrintToChat(error);
-                }
-            }
+            if (buttons == MenuButtons.Select && (uint)menu.Option < (uint)emoteMap.Count)
+                PlayMenuSelection(player, emoteMap[menu.Option]);
         }, false, freezePlayer: true, disableDeveloper: !Config.KitsuneMenuDeveloperDisplay);
     }
 
@@ -79,41 +66,7 @@ public partial class Plugin
 
         var menu = new ChatMenu(title);
 
-        var OnEmoteSelect = (CCSPlayerController player, ChatMenuOption option) =>
-        {
-            MenuManager.CloseActiveMenu(player);
-
-            string emoteName = option.Text;
-
-            var emote = GetEmoteByName(emoteName, !isDance);
-
-            if (emote == null)
-                return;
-
-            string error = "";
-            if (!PlayEmote(player, emote, ref error))
-            {
-                if (!string.IsNullOrEmpty(error))
-                    player.PrintToChat(error);
-            }
-        };
-
-        var purchased = GetPurchasedModels(player.SteamID);
-        foreach (var emote in Config.EmoteDances)
-        {
-            if (isDance && emote.IsEmote)
-                continue;
-            else if (!isDance && !emote.IsEmote)
-                continue;
-
-            if (purchased?.Contains(emote.Name) != true)
-                continue;
-
-            string emoteName = $"{Localizer.ForPlayer(player, $"{emote.Name}")}";
-
-            menu.AddMenuOption(emoteName, OnEmoteSelect);
-        }
-
+        AddMenuOptions(menu, player, isDance);
         MenuManager.OpenChatMenu(player, menu);
     }
 
@@ -123,41 +76,31 @@ public partial class Plugin
 
         var menu = new CenterHtmlMenu(title, this);
 
-        var OnEmoteSelect = (CCSPlayerController player, ChatMenuOption option) =>
-        {
-            MenuManager.CloseActiveMenu(player);
+        AddMenuOptions(menu, player, isDance);
+        MenuManager.OpenCenterHtmlMenu(this, player, menu);
+    }
 
-            string emoteName = option.Text;
-
-            var emote = GetEmoteByName(emoteName, !isDance);
-
-            if (emote == null)
-                return;
-
-            string error = "";
-            if (!PlayEmote(player, emote, ref error))
-            {
-                player.PrintToChat(error);
-            }
-        };
-
+    private void AddMenuOptions(BaseMenu menu, CCSPlayerController player, bool isDance)
+    {
         var purchased = GetPurchasedModels(player.SteamID);
         foreach (var emote in Config.EmoteDances)
         {
-            if (isDance && emote.IsEmote)
-                continue;
-            else if (!isDance && !emote.IsEmote)
+            if (emote.IsEmote == isDance || purchased?.Contains(emote.Name) != true)
                 continue;
 
-            if (purchased?.Contains(emote.Name) != true)
-                continue;
-
-            string emoteName = $"{Localizer.ForPlayer(player, $"{emote.Name}")}";
-
-            menu.AddMenuOption(emoteName, OnEmoteSelect);
+            menu.AddMenuOption(Localizer.ForPlayer(player, emote.Name), (target, _) =>
+            {
+                MenuManager.CloseActiveMenu(target);
+                PlayMenuSelection(target, emote);
+            });
         }
+    }
 
-        MenuManager.OpenCenterHtmlMenu(this, player, menu);
+    private void PlayMenuSelection(CCSPlayerController player, Emote emote)
+    {
+        string error = "";
+        if (!PlayEmote(player, emote, ref error) && !string.IsNullOrEmpty(error))
+            player.PrintToChat(error);
     }
 
     public string GetEmoteTranslation(string name)

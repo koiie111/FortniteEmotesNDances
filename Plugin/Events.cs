@@ -2,7 +2,6 @@ using CounterStrikeSharp.API;
 using CounterStrikeSharp.API.Core;
 using CounterStrikeSharp.API.Core.Attributes.Registration;
 using CounterStrikeSharp.API.Modules.Cvars;
-using CounterStrikeSharp.API.Modules.Timers;
 
 namespace FortniteEmotes;
 
@@ -11,10 +10,10 @@ public partial class Plugin
     [GameEventHandler(HookMode.Pre)]
     public HookResult OnRoundPreStart(EventRoundPrestart @event, GameEventInfo @info)
     {
-        playerWeapons.Clear();
-        playerItems.Clear();
         g_bRoundEnd = false;
         StopAllEmotes();
+        playerWeapons.Clear();
+        playerItems.Clear();
         EmitSoundExtension.ClearSounds();
         return HookResult.Continue;
     }
@@ -25,7 +24,7 @@ public partial class Plugin
         g_bRoundEnd = true;
 
         var roundRestartDelay = ConVar.Find("mp_round_restart_delay")?.GetPrimitiveValue<float>() ?? 7.0f;
-        AddTimer(Math.Max(0.1f, roundRestartDelay - 0.2f), StopAllEmotes, TimerFlags.STOP_ON_MAPCHANGE);
+        AddMapTimer(Math.Max(0.1f, roundRestartDelay - 0.2f), StopAllEmotes);
         return HookResult.Continue;
     }
 

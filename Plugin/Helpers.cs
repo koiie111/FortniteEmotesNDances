@@ -4,7 +4,6 @@ using CounterStrikeSharp.API.Modules.Admin;
 using CounterStrikeSharp.API.Modules.Entities.Constants;
 using CounterStrikeSharp.API.Modules.Memory;
 using CounterStrikeSharp.API.Modules.Memory.DynamicFunctions;
-using CounterStrikeSharp.API.Modules.Timers;
 using CounterStrikeSharp.API.Modules.Utils;
 using CSSTimer = CounterStrikeSharp.API.Modules.Timers.Timer;
 using CounterStrikeSharp.API.Modules.UserMessages;
@@ -34,15 +33,15 @@ public partial class Plugin
         {
             PlayerAlpha = 255;
             PlayerMoveType = MoveType_t.MOVETYPE_WALK;
-            CancelTimers();
+            CancelTimers(timer => timer.Kill());
             CurrentSound = "";
         }
 
-        internal void CancelTimers()
+        internal void CancelTimers(Action<CSSTimer> cancel)
         {
-            Timer?.Kill();
-            DefaultAnimTimer?.Kill();
-            SoundTimer?.Kill();
+            if (Timer != null) cancel(Timer);
+            if (DefaultAnimTimer != null) cancel(DefaultAnimTimer);
+            if (SoundTimer != null) cancel(SoundTimer);
             Timer = DefaultAnimTimer = SoundTimer = null;
         }
     }
@@ -223,7 +222,7 @@ public partial class Plugin
         {
             if (emote.SetToDefaultAnimationDuration > 0)
             {
-                settings.DefaultAnimTimer = AddTimer(emote.SetToDefaultAnimationDuration, () =>
+                settings.DefaultAnimTimer = AddMapTimer(emote.SetToDefaultAnimationDuration, () =>
                 {
                     if (!prop.IsValid || !IsAlive(GetCurrentSessionPawn(session)))
                         return;
@@ -233,7 +232,7 @@ public partial class Plugin
 
                     if (session.Node != null && emote.AnimationDuration > 0)
                         ScheduleStop(session, emote.AnimationDuration);
-                }, TimerFlags.STOP_ON_MAPCHANGE);
+                });
             }
             else
             {
@@ -275,7 +274,7 @@ public partial class Plugin
                 EmitSound(target, emote.Sound, emote.SoundVolume);
                 if (float.IsFinite(emote.LoopSoundAfterSeconds) && emote.LoopSoundAfterSeconds > 0)
                 {
-                    settings.SoundTimer = AddTimer(Math.Max(0.25f, emote.LoopSoundAfterSeconds), () =>
+                    settings.SoundTimer = AddMapTimer(Math.Max(0.25f, emote.LoopSoundAfterSeconds), () =>
                     {
                         if (!prop.IsValid || !IsAlive(GetCurrentSessionPawn(session)))
                         {
@@ -285,7 +284,7 @@ public partial class Plugin
 
                         if (Config.DebugLogs) DebugLogs("SoundPlayed: " + emote.Sound);
                         EmitSound(target, emote.Sound, emote.SoundVolume);
-                    }, TimerFlags.REPEAT | TimerFlags.STOP_ON_MAPCHANGE);
+                    }, repeat: true);
                 }
             }
         }
@@ -295,14 +294,14 @@ public partial class Plugin
 
     private void ScheduleStop(ActiveEmote session, float delay)
     {
-        session.Settings.Timer = AddTimer(delay, () =>
+        session.Settings.Timer = AddMapTimer(delay, () =>
         {
             if (session.Node == null || _pluginUnloading)
                 return;
 
             session.Settings.Timer = null;
             StopActiveEmote(session);
-        }, TimerFlags.STOP_ON_MAPCHANGE);
+        });
     }
 
     private bool HasPermision(CCSPlayerController player, List<string> permissions)
@@ -468,7 +467,7 @@ public partial class Plugin
 
         DeactivateEmote(session);
         var settings = session.Settings;
-        settings.CancelTimers();
+        settings.CancelTimers(CancelMapTimer);
         var pawn = GetSessionPawn(session);
         try
         {
@@ -1097,22 +1096,11 @@ public partial class Plugin
         }
     }
 
-    private void RefreshGlovesModel(CCSPlayerPawn pawn)
+    private static void RefreshGlovesModel(CCSPlayerPawn pawn)
     {
-        SetBodygroup(pawn, "first_or_third_person", 0);
-
-        AddTimer(0.2f, () =>
-        {
-            if (pawn == null || !pawn.IsValid)
-                return;
-
-            SetBodygroup(pawn, "first_or_third_person", 1);
-        }, TimerFlags.STOP_ON_MAPCHANGE);
-    }
-
-    private void SetBodygroup(CCSPlayerPawn pawn, string group, int value)
-    {
-        pawn.AcceptInput("SetBodygroup", value: $"{group},{value}");
+        pawn.AcceptInput("SetBodygroup", value: "first_or_third_person,0");
+        // Finish on this pawn even if the plugin is reloaded during the refresh.
+        pawn.AddEntityIOEvent("SetBodygroup", value: "first_or_third_person,1", delay: 0.2f);
     }
 
     public static void UpdateCamera(CDynamicProp cameraProp, CCSPlayerController target, bool blockcamera = true)

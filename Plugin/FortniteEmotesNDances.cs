@@ -303,6 +303,7 @@ public partial class Plugin : BasePlugin, IPluginConfig<PluginConfig>
         base.Unload(hotReload);
 
         StopAllEmotes();
+        CancelMapTimers();
         RemoveEmoteListeners();
 
         if (_animationOutputRegistered)
@@ -455,6 +456,7 @@ public partial class Plugin : BasePlugin, IPluginConfig<PluginConfig>
     public void OnMapStart(string map)
     {
         StopAllEmotes();
+        CancelMapTimers();
         _mapGeneration++;
         g_PlayerSettings.Clear();
 
@@ -469,17 +471,19 @@ public partial class Plugin : BasePlugin, IPluginConfig<PluginConfig>
         g_GloveSnapshots.Clear();
 
         int mapGeneration = _mapGeneration;
-        AddTimer(1.0f, () =>
+        AddMapTimer(1.0f, () =>
         {
             if (_pluginUnloading || mapGeneration != _mapGeneration)
                 return;
             g_GameRules = Utilities.FindAllEntitiesByDesignerName<CCSGameRulesProxy>("cs_gamerules").FirstOrDefault()?.GameRules;
-        }, CounterStrikeSharp.API.Modules.Timers.TimerFlags.STOP_ON_MAPCHANGE);
+        });
     }
 
     private void OnMapEnd()
     {
+        _pendingAccessActions.Clear();
         StopAllEmotes();
+        CancelMapTimers();
         _mapGeneration++;
         ResetModelCheck();
     }
