@@ -773,7 +773,7 @@ public partial class Plugin
 
         var weaponServices = player.PlayerPawn.Value!.WeaponServices;
 
-        if (weaponServices == null)
+        if (weaponServices == null || player.PlayerPawn.Value.ItemServices == null)
             return;
 
         Dictionary<string, List<(int, int)>> weaponsWithAmmo = [];
@@ -797,7 +797,6 @@ public partial class Plugin
                 }
 
                 value.Add((clip1, reservedAmmo));
-                weapon?.AddEntityIOEvent("Kill", weapon, null, "", 0.1f);
             }
         }
         for (int i = 0; i < 32; i++)
@@ -806,6 +805,7 @@ public partial class Plugin
         }
         playerWeapons[player.Slot] = weaponsWithAmmo;
         playerItems[player.Slot] = itemsWithAmmo;
+        player.RemoveWeapons();
     }
 
     private void GivePlayerWeaponsBack(CCSPlayerController player)
@@ -826,22 +826,11 @@ public partial class Plugin
                 {
                     try
                     {
-                        var newWeapon = new CBasePlayerWeapon(player.GiveNamedItem(weapon.Key));
-                        if (newWeapon == null) continue;
-                        Server.NextWorldUpdate(() =>
-                        {
-                            if (!newWeapon.IsValid) return;
+                        var newWeapon = player.GiveNamedItem<CBasePlayerWeapon>(weapon.Key);
+                        if (newWeapon is not { IsValid: true }) continue;
 
-                            try
-                            {
-                                newWeapon.Clip1 = ammo.Item1;
-                                newWeapon.ReserveAmmo[0] = ammo.Item2;
-                            }
-                            catch (Exception ex)
-                            {
-                                Logger.LogWarning("Error setting weapon properties: " + ex.Message);
-                            }
-                        });
+                        newWeapon.Clip1 = ammo.Item1;
+                        newWeapon.ReserveAmmo[0] = ammo.Item2;
                     }
                     catch (Exception ex)
                     {
