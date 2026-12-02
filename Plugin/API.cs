@@ -12,7 +12,7 @@ public partial class Plugin
     public void API_OnLoad()
     {
         FortniteEmotesApi = new FortniteEmotesApi(this);
-        Capabilities.RegisterPluginCapability(g_PluginCapability, () => FortniteEmotesApi);
+        FortniteEmotesCapability.Attach(g_PluginCapability, FortniteEmotesApi);
     }
 }
 
@@ -27,13 +27,8 @@ public class FortniteEmotesApi : IFortniteEmotesAPI
         this.plugin = plugin;
     }
 
-    public HookResult InvokeOnPlayerEmote(CCSPlayerController player, Emote emote)
-    {
-        if (OnPlayerEmotePre == null)
-            return HookResult.Continue;
-
-        return OnPlayerEmotePre.Invoke(player, emote);
-    }
+    public HookResult InvokeOnPlayerEmote(CCSPlayerController player, Emote emote) =>
+        FortniteEmotesCapability.InvokePreHandlers(OnPlayerEmotePre, player, emote);
 
     public bool PlayEmote(CCSPlayerController player, string emote, ref string error)
     {

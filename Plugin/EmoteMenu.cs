@@ -27,9 +27,9 @@ public partial class Plugin
         string title = isDance ? Localizer.ForPlayer(player, "emote.dancemenutitle") : Localizer.ForPlayer(player, "emote.emotemenutitle");
 
         List<MenuItem> items = [];
-        var emoteMap = new Dictionary<int, string>();
-        int i = 0;
+        var emoteMap = new List<Emote>();
 
+        var purchased = GetPurchasedModels(player.SteamID);
         foreach (var emote in Config.EmoteDances)
         {
             if (isDance && emote.IsEmote)
@@ -37,11 +37,12 @@ public partial class Plugin
             else if (!isDance && !emote.IsEmote)
                 continue;
 
-            if (!HasPurchasedAccess(player, emote))
+            if (purchased?.Contains(emote.Name) != true)
                 continue;
 
-            items.Add(new MenuItem(MenuItemType.Button, [new MenuValue(Localizer.ForPlayer(player, emote.Name))]));
-            emoteMap[i++] = Localizer.ForPlayer(player, emote.Name);
+            string label = Localizer.ForPlayer(player, emote.Name);
+            items.Add(new MenuItem(MenuItemType.Button, [new MenuValue(label)]));
+            emoteMap.Add(emote);
         }
 
         if (items.Count == 0)
@@ -54,20 +55,8 @@ public partial class Plugin
         {
             if (selected == null) return;
 
-            if (buttons == MenuButtons.Select && emoteMap.TryGetValue(menu.Option, out var emoteSelected))
-            {
-                var emote = GetEmoteByName(emoteSelected, !isDance);
-
-                if (emote == null)
-                    return;
-
-                string error = "";
-                if (!PlayEmote(player, emote, ref error))
-                {
-                    if (!string.IsNullOrEmpty(error))
-                        player.PrintToChat(error);
-                }
-            }
+            if (buttons == MenuButtons.Select && (uint)menu.Option < (uint)emoteMap.Count)
+                PlayMenuSelection(player, emoteMap[menu.Option]);
         }, false, freezePlayer: true, disableDeveloper: !Config.KitsuneMenuDeveloperDisplay);
     }
 
@@ -77,40 +66,7 @@ public partial class Plugin
 
         var menu = new ChatMenu(title);
 
-        var OnEmoteSelect = (CCSPlayerController player, ChatMenuOption option) =>
-        {
-            MenuManager.CloseActiveMenu(player);
-
-            string emoteName = option.Text;
-
-            var emote = GetEmoteByName(emoteName, !isDance);
-
-            if (emote == null)
-                return;
-
-            string error = "";
-            if (!PlayEmote(player, emote, ref error))
-            {
-                if (!string.IsNullOrEmpty(error))
-                    player.PrintToChat(error);
-            }
-        };
-
-        foreach (var emote in Config.EmoteDances)
-        {
-            if (isDance && emote.IsEmote)
-                continue;
-            else if (!isDance && !emote.IsEmote)
-                continue;
-
-            if (!HasPurchasedAccess(player, emote))
-                continue;
-
-            string emoteName = $"{Localizer.ForPlayer(player, $"{emote.Name}")}";
-
-            menu.AddMenuOption(emoteName, OnEmoteSelect);
-        }
-
+        AddMenuOptions(menu, player, isDance);
         MenuManager.OpenChatMenu(player, menu);
     }
 
@@ -120,45 +76,36 @@ public partial class Plugin
 
         var menu = new CenterHtmlMenu(title, this);
 
-        var OnEmoteSelect = (CCSPlayerController player, ChatMenuOption option) =>
-        {
-            MenuManager.CloseActiveMenu(player);
+        AddMenuOptions(menu, player, isDance);
+        MenuManager.OpenCenterHtmlMenu(this, player, menu);
+    }
 
-            string emoteName = option.Text;
-
-            var emote = GetEmoteByName(emoteName, !isDance);
-
-            if (emote == null)
-                return;
-
-            string error = "";
-            if (!PlayEmote(player, emote, ref error))
-            {
-                player.PrintToChat(error);
-            }
-        };
-
+    private void AddMenuOptions(BaseMenu menu, CCSPlayerController player, bool isDance)
+    {
+        var purchased = GetPurchasedModels(player.SteamID);
         foreach (var emote in Config.EmoteDances)
         {
-            if (isDance && emote.IsEmote)
-                continue;
-            else if (!isDance && !emote.IsEmote)
+            if (emote.IsEmote == isDance || purchased?.Contains(emote.Name) != true)
                 continue;
 
-            if (!HasPurchasedAccess(player, emote))
-                continue;
-
-            string emoteName = $"{Localizer.ForPlayer(player, $"{emote.Name}")}";
-
-            menu.AddMenuOption(emoteName, OnEmoteSelect);
+            menu.AddMenuOption(Localizer.ForPlayer(player, emote.Name), (target, _) =>
+            {
+                MenuManager.CloseActiveMenu(target);
+                PlayMenuSelection(target, emote);
+            });
         }
+    }
 
-        MenuManager.OpenCenterHtmlMenu(this, player, menu);
+    private void PlayMenuSelection(CCSPlayerController player, Emote emote)
+    {
+        string error = "";
+        if (!PlayEmote(player, emote, ref error) && !string.IsNullOrEmpty(error))
+            player.PrintToChat(error);
     }
 
     public string GetEmoteTranslation(string name)
     {
-        return g_EmoteTransMap.ContainsKey(name) ? g_EmoteTransMap[name] : name;
+        return g_EmoteTransMap.GetValueOrDefault(name, name);
     }
 
     public Emote? GetEmoteBySelector(CCSPlayerController player, string selector, bool emote)
@@ -168,10 +115,16 @@ public partial class Plugin
             if (number < 1)
                 return null;
 
-            return Config.EmoteDances
-                .Where(item => item.IsEmote == emote)
-                .Where(item => HasPurchasedAccess(player, item))
-                .ElementAtOrDefault(number - 1);
+            if (GetPurchasedModels(player.SteamID) is not { } purchased)
+                return null;
+
+            foreach (var item in Config.EmoteDances)
+            {
+                if (item.IsEmote == emote && purchased.Contains(item.Name) && --number == 0)
+                    return item;
+            }
+
+            return null;
         }
 
         return GetEmoteByName(selector, emote, true);
@@ -181,61 +134,8 @@ public partial class Plugin
     {
         if (partial)
         {
-            var sname = name.ToLower();
-
-            var list = Config.EmoteDances
-                .Where(s => s.IsEmote == emote)
-                .OrderBy(s =>
-                {
-                    var emoteName = s.Name.ToLower();
-                    var emoteNameTranslated = GetEmoteTranslation(s.Name).ToLower();
-
-                    var ems = emoteName.Split('_').ToList();
-
-                    foreach (var em in ems)
-                    {
-                        // Don't search Emote_ and Dance_ prefix
-                        if (em.Equals("Emote_") || em.Equals("Dance_"))
-                        {
-                            continue;
-                        }
-
-                        if (em.Equals(sname))
-                            return -1;
-                    }
-
-                    ems = emoteNameTranslated.Split(' ').ToList();
-
-                    foreach (var em in ems)
-                    {
-                        if (em.Equals(sname))
-                            return -1;
-                    }
-
-                    return 1;
-                })
-                .Where(s =>
-                {
-                    var ems = s.Name.ToLower().Split('_').ToList();
-                    foreach (var em in ems)
-                    {
-                        if (em.Equals(sname))
-                            return true;
-                    }
-
-                    ems = GetEmoteTranslation(s.Name).ToLower().Split(' ').ToList();
-                    foreach (var em in ems)
-                    {
-                        if (em.Equals(sname))
-                            return true;
-                    }
-
-                    return false;
-                })
-                .ToList();
-
-            return list.Count > 0 ? list.First() : null;
+            return CatalogSearch.FindByToken(Config.EmoteDances, name, emote, GetEmoteTranslation);
         }
-        return Config.EmoteDances.FirstOrDefault(x => GetEmoteTranslation(x.Name).Equals(name) && x.IsEmote == emote);
+        return CatalogSearch.FindExact(Config.EmoteDances, name, emote, GetEmoteTranslation);
     }
 }

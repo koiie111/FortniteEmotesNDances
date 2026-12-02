@@ -27,7 +27,7 @@ public partial class Plugin : BasePlugin, IPluginConfig<PluginConfig>
 
     private PlayerButtons g_CancelButtons;
 
-    private Dictionary<ulong, PlayerSettings> g_PlayerSettings = new();
+    private readonly Dictionary<ulong, PlayerSettings> g_PlayerSettings = new();
 
     private Dictionary<Emote, List<string>> g_ChatTriggers = new();
 
@@ -271,11 +271,8 @@ public partial class Plugin : BasePlugin, IPluginConfig<PluginConfig>
     {
         base.Load(hotReload);
         RegisterListener<Listeners.OnMapStart>(OnMapStart);
-        RegisterListener<Listeners.OnMapEnd>(ResetModelCheck);
-        RegisterListener<Listeners.OnTick>(OnTick);
+        RegisterListener<Listeners.OnMapEnd>(OnMapEnd);
         RegisterListener<Listeners.OnServerPrecacheResources>(OnServerPrecacheResources);
-
-        Transmit_OnLoad();
 
         // AddCommandListener("say", OnSay, HookMode.Pre);
         // AddCommandListener("say_team", OnSay, HookMode.Pre);
@@ -302,20 +299,23 @@ public partial class Plugin : BasePlugin, IPluginConfig<PluginConfig>
     public override void Unload(bool hotReload)
     {
         _pluginUnloading = true;
+        FortniteEmotesCapability.Detach(FortniteEmotesApi);
         _pendingAccessActions.Clear();
         base.Unload(hotReload);
 
-        Transmit_OnUnload();
-
         StopAllEmotes();
+        CancelMapTimers();
+        RemoveEmoteListeners();
+
+        if (_animationOutputRegistered)
+            UnhookEntityOutput("prop_dynamic", "OnAnimationDone", EndAnimation);
 
         DisposeModelCheck();
 
         RemoveAllCommands();
 
         RemoveListener<Listeners.OnMapStart>(OnMapStart);
-        RemoveListener<Listeners.OnMapEnd>(ResetModelCheck);
-        RemoveListener<Listeners.OnTick>(OnTick);
+        RemoveListener<Listeners.OnMapEnd>(OnMapEnd);
         RemoveListener<Listeners.OnServerPrecacheResources>(OnServerPrecacheResources);
 
         // RemoveCommandListener("say", OnSay, HookMode.Pre);
@@ -329,7 +329,7 @@ public partial class Plugin : BasePlugin, IPluginConfig<PluginConfig>
 
     private HookResult OnTakeDamage(CBaseEntity victim, CTakeDamageInfo damageinfo)
     {
-        if (g_GameRules == null) return HookResult.Continue;
+        if (_activeEmotes.Count == 0 || g_GameRules == null) return HookResult.Continue;
 
         if (victim == null || !victim.IsValid) return HookResult.Continue;
 
@@ -345,7 +345,8 @@ public partial class Plugin : BasePlugin, IPluginConfig<PluginConfig>
 
         var steamID = victimController.SteamID;
 
-        if (g_PlayerSettings.ContainsKey(steamID) && g_PlayerSettings[steamID].IsDancing && damageinfo.Damage > 0)
+        if (_activeBySteamId.TryGetValue(steamID, out var session) && session.Owns(victimController) &&
+            pawn.EntityHandle.Raw == session.PawnHandle && damageinfo.Damage > 0)
         {
             damageinfo.Damage = 0;
         }
@@ -393,13 +394,11 @@ public partial class Plugin : BasePlugin, IPluginConfig<PluginConfig>
 
     public HookResult OnMessage(UserMessage um)
     {
-        if (Utilities.GetPlayerFromIndex(um.ReadInt("entityindex")) is not CCSPlayerController player || player.IsBot)
+        if (!Config.ChatTriggersEnabled ||
+            Utilities.GetPlayerFromIndex(um.ReadInt("entityindex")) is not CCSPlayerController player || player.IsBot)
         {
             return HookResult.Continue;
         }
-
-        if (!Config.ChatTriggersEnabled || player == null)
-            return HookResult.Continue;
 
         string message = um.ReadString("param2");
 
@@ -431,7 +430,7 @@ public partial class Plugin : BasePlugin, IPluginConfig<PluginConfig>
     {
         foreach (var trigger in g_ChatTriggers)
         {
-            if (trigger.Value.Any(message.Equals))
+            if (trigger.Value.Contains(message))
             {
                 var emote = trigger.Key;
                 WithPlayerAccess(player, () =>
@@ -457,9 +456,10 @@ public partial class Plugin : BasePlugin, IPluginConfig<PluginConfig>
 
     public void OnMapStart(string map)
     {
-        foreach (var settings in g_PlayerSettings.Values)
-            settings.Reset();
-        g_PlayerSettings = new();
+        StopAllEmotes();
+        CancelMapTimers();
+        _mapGeneration++;
+        g_PlayerSettings.Clear();
 
         g_GameRules = null;
 
@@ -471,91 +471,22 @@ public partial class Plugin : BasePlugin, IPluginConfig<PluginConfig>
 
         g_GloveSnapshots.Clear();
 
-        AddTimer(1.0f, () =>
+        int mapGeneration = _mapGeneration;
+        AddMapTimer(1.0f, () =>
         {
+            if (_pluginUnloading || mapGeneration != _mapGeneration)
+                return;
             g_GameRules = Utilities.FindAllEntitiesByDesignerName<CCSGameRulesProxy>("cs_gamerules").FirstOrDefault()?.GameRules;
-        }, CounterStrikeSharp.API.Modules.Timers.TimerFlags.STOP_ON_MAPCHANGE);
+        });
     }
 
-    public void OnTick()
+    private void OnMapEnd()
     {
-        if (!g_PlayerSettings.Values.Any(settings => settings.IsDancing))
-            return;
-
-        foreach (var player in Utilities.GetPlayers().Where(p => !p.IsHLTV && !p.IsBot))
-        {
-            var steamID = player.SteamID;
-
-            if (!g_PlayerSettings.ContainsKey(steamID))
-            {
-                continue;
-            }
-
-            if (g_PlayerSettings[steamID].IsDancing)
-            {
-                /*
-                if(player.PlayerPawn.IsValidPawnAlive() && !player.PlayerPawn.Value!.OnGroundLastTick)
-                {
-                    StopEmote(player);
-                    continue;
-                }
-                */
-
-                if (Config.ForcePlayerVisibility)
-                {
-                    SetPlayerInvisible(player);
-                }
-
-                if (player.PlayerPawn.IsValidPawnAlive() && GetPlayerSpeed(player) > 350 && Config.EmoteFreezePlayer)
-                {
-                    StopEmote(player);
-                    continue;
-                }
-
-                if (Config.EmoteMenuType != 2 || (Config.EmoteMenuType == 2 && (Menu.GetMenus(player) == null || Menu.GetMenus(player)?.Count <= 0)))
-                {
-                    if ((player.Buttons & g_CancelButtons) != 0)
-                    {
-                        StopEmote(player);
-                        continue;
-                    }
-                }
-
-                if (g_PlayerSettings[steamID].CameraProp != null && Config.CameraMoveable)
-                {
-                    UpdateCamera(g_PlayerSettings[steamID].CameraProp!, player, Config.CameraBlockObject);
-                }
-
-                if (!Config.EmoteFreezePlayer)
-                {
-                    if (g_PlayerSettings[steamID].CloneProp != null)
-                    {
-                        UpdateAnimProp(g_PlayerSettings[steamID].CloneProp!, player);
-                    }
-                }
-
-                if (player.PlayerPawn.IsValidPawnAlive())
-                {
-                    var activeWeapon = player.PlayerPawn.Value!.WeaponServices!.ActiveWeapon.Value;
-
-                    if (activeWeapon != null && activeWeapon.IsValid)
-                    {
-                        var tickThreshold = Server.TickCount + (64 * 60);
-                        var tickNextAttack = Server.TickCount + (64 * 120);
-
-                        var resetNextAttack = activeWeapon.NextSecondaryAttackTick <= tickThreshold;
-
-                        if (resetNextAttack)
-                        {
-                            activeWeapon.NextPrimaryAttackTick = tickNextAttack;
-                            Utilities.SetStateChanged(activeWeapon, "CBasePlayerWeapon", "m_nNextPrimaryAttackTick");
-                            activeWeapon.NextSecondaryAttackTick = tickNextAttack;
-                            Utilities.SetStateChanged(activeWeapon, "CBasePlayerWeapon", "m_nNextSecondaryAttackTick");
-                        }
-                    }
-                }
-            }
-        }
+        _pendingAccessActions.Clear();
+        StopAllEmotes();
+        CancelMapTimers();
+        _mapGeneration++;
+        ResetModelCheck();
     }
 
     public void OnServerPrecacheResources(ResourceManifest resource)

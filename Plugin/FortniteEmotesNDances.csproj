@@ -24,6 +24,12 @@
     <Copy SourceFiles="@(CustomSourceFiles)" DestinationFolder="$(CustomTargetDir)" SkipUnchangedFiles="true" />
   </Target>
 
+  <Target Name="InstallSharedKitsuneMenu" AfterTargets="Build">
+    <Copy SourceFiles="../lib/KitsuneMenu.dll"
+          DestinationFolder="$(MSBuildProjectDirectory)/FortniteEmotesNDances/shared/KitsuneMenu"
+          SkipUnchangedFiles="true" />
+  </Target>
+
   <ItemGroup>
     <CustomSourceFiles Include="$(CustomSourceDir)\**\*.*" />
   </ItemGroup>
@@ -34,10 +40,11 @@
       <ExcludeAssets>runtime</ExcludeAssets>
       <IncludeAssets>compile; build; native; contentfiles; analyzers; buildtransitive</IncludeAssets>
     </PackageReference>
-    <PackageReference Include="MySqlConnector" Version="2.3.7" />
+    <PackageReference Include="MySqlConnector" Version="2.6.1" />
 
     <Reference Include="KitsuneMenu">
       <HintPath>../lib/KitsuneMenu.dll</HintPath>
+      <Private>false</Private>
     </Reference>
     <ProjectReference Include="..\API\FortniteEmotesNDancesAPI.csproj">
       <Private>false</Private>

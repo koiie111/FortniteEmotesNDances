@@ -10,6 +10,9 @@
     <PackageReference Include="Microsoft.NET.Test.Sdk" Version="17.12.0" />
     <PackageReference Include="xunit" Version="2.9.2" />
     <PackageReference Include="xunit.runner.visualstudio" Version="2.8.2" PrivateAssets="all" />
+    <ProjectReference Include="../API/FortniteEmotesNDancesAPI.csproj" />
+    <Compile Include="../Plugin/CatalogSearch.cs" Link="CatalogSearch.cs" />
+    <Compile Include="../Plugin/PurchasedModels.cs" Link="PurchasedModels.cs" />
     <Compile Include="../Plugin/ModelAvailability.cs" Link="ModelAvailability.cs" />
   </ItemGroup>
 </Project>

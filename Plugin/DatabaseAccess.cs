@@ -1,4 +1,3 @@
-using System.Collections.Concurrent;
 using CounterStrikeSharp.API;
 using CounterStrikeSharp.API.Core;
 using CounterStrikeSharp.API.Core.Attributes.Registration;
@@ -12,14 +11,17 @@ public partial class Plugin
 {
     private const string AccessTable = "fortnite_emotes_access";
 
-    private sealed record AccessCacheEntry(HashSet<string> Models, DateTime ExpiresAt);
+    private const int AccessRetrySeconds = 5;
+    private static readonly Dictionary<string, ulong> NoPurchases = new();
+    private sealed record AccessCacheEntry(Dictionary<string, ulong>? Models, DateTimeOffset RefreshAfter);
 
-    private readonly ConcurrentDictionary<ulong, AccessCacheEntry> _accessCache = new();
-    private readonly ConcurrentDictionary<ulong, Task<AccessCacheEntry>> _accessLoads = new();
+    // Access state is owned by the game thread. The query only returns a detached set of names.
+    private readonly Dictionary<ulong, AccessCacheEntry> _accessCache = new();
+    private readonly Dictionary<ulong, object> _accessLoads = new();
     private string _databaseConnectionString = "";
-    private volatile bool _databaseAvailable;
-    private sealed class PendingAccessAction(Action action)
+    private sealed class PendingAccessAction(CCSPlayerController player, Action action)
     {
+        internal readonly CCSPlayerController Player = player;
         internal Action Action = action;
     }
     // Game-thread only. Repeated commands while the first query is pending replace the requested
@@ -45,32 +47,11 @@ public partial class Plugin
         _accessCache.Clear();
         _accessLoads.Clear();
 
-        // Never touch the database on the game thread: a slow query stalls the tick and
-        // can contribute to network backlogs and disconnects.
-        Task.Run(() =>
+        // A failed purchase query is retried on demand, including after a cold start.
+        Server.NextWorldUpdate(() =>
         {
-            try
-            {
-                using var connection = new MySqlConnection(_databaseConnectionString);
-                connection.Open();
-                using var command = connection.CreateCommand();
-                command.CommandText = $"SELECT `model` FROM `{AccessTable}` LIMIT 0";
-                command.ExecuteNonQuery();
-                _databaseAvailable = true;
-                Logger.LogInformation("Database access checks initialized using table {Table}.", AccessTable);
-
-                if (!_pluginUnloading)
-                    Server.NextWorldUpdate(() =>
-                    {
-                        if (!_pluginUnloading)
-                            PrefetchAccessForConnectedPlayers();
-                    });
-            }
-            catch (Exception exception)
-            {
-                _databaseAvailable = false;
-                Logger.LogError(exception, "Database access checks are unavailable. Players will not be able to use purchased emotes or dances.");
-            }
+            if (!_pluginUnloading)
+                PrefetchAccessForConnectedPlayers();
         });
     }
 
@@ -79,7 +60,7 @@ public partial class Plugin
         foreach (var player in Utilities.GetPlayers())
         {
             if (player.IsValid && !player.IsBot && !player.IsHLTV)
-                LoadAccessAsync(player.SteamID);
+                GetPurchasedModels(player.SteamID);
         }
     }
 
@@ -88,27 +69,24 @@ public partial class Plugin
     {
         var player = @event.Userid;
         if (player != null && player.IsValid && !player.IsBot && !player.IsHLTV)
-            LoadAccessAsync(player.SteamID);
+            GetPurchasedModels(player.SteamID);
 
         return HookResult.Continue;
     }
 
-    [GameEventHandler]
+    [GameEventHandler(HookMode.Pre)]
     public HookResult OnPlayerDisconnectAccess(EventPlayerDisconnect @event, GameEventInfo info)
     {
-        var player = @event.Userid;
-        if (player != null && player.IsValid)
+        if (@event.Userid is { IsValid: true } player)
         {
-            _accessCache.TryRemove(player.SteamID, out _);
-            _pendingAccessActions.Remove(player.SteamID);
-            if (g_PlayerSettings.TryGetValue(player.SteamID, out var settings))
-            {
-                if (player.PlayerPawn.IsValidPawnAlive())
-                    StopEmote(player);
-                RemoveEmoteEntities(settings);
-                settings.Reset();
-                g_PlayerSettings.Remove(player.SteamID);
-            }
+            ulong steamId = player.SteamID;
+            _accessCache.Remove(steamId);
+            _accessLoads.Remove(steamId);
+            _pendingAccessActions.Remove(steamId);
+            if (_activeBySteamId.TryGetValue(steamId, out var session) && session.Owns(player))
+                StopActiveEmote(session);
+            g_PlayerSettings.Remove(steamId);
+            g_GloveSnapshots.Remove(steamId);
             playerWeapons.Remove(player.Slot);
             playerItems.Remove(player.Slot);
         }
@@ -116,135 +94,105 @@ public partial class Plugin
         return HookResult.Continue;
     }
 
-    /// <summary>
-    /// Starts (or joins) a background load of a player's purchased models. Never blocks.
-    /// </summary>
-    private Task<AccessCacheEntry> LoadAccessAsync(ulong steamId)
+    private void LoadAccessAsync(ulong steamId)
     {
-        if (!_databaseAvailable || steamId == 0)
-            return Task.FromResult(new AccessCacheEntry(new HashSet<string>(StringComparer.OrdinalIgnoreCase), DateTime.MaxValue));
+        if (_pluginUnloading || steamId == 0 || _accessLoads.ContainsKey(steamId))
+            return;
 
-        var task = _accessLoads.GetOrAdd(steamId, id =>
+        var load = new object();
+        _accessLoads.Add(steamId, load);
+        string connectionString = _databaseConnectionString;
+        int lifetime = Math.Max(1, Config.Database.AccessCacheSeconds);
+
+        _ = Task.Run(async () =>
         {
-            var connectionString = _databaseConnectionString;
-            var lifetime = Math.Max(1, Config.Database.AccessCacheSeconds);
-
-            return Task.Run(async () =>
+            Dictionary<string, ulong>? models = null;
+            try
             {
-                try
+                var purchased = new Dictionary<string, ulong>(StringComparer.OrdinalIgnoreCase);
+                await using var connection = new MySqlConnection(connectionString);
+                await connection.OpenAsync();
+                await using var command = connection.CreateCommand();
+                command.CommandText = $@"
+                    SELECT `model`, `expires`
+                    FROM `{AccessTable}`
+                    WHERE `steamid` = @steamid
+                      AND (`expires` = 0 OR `expires` > UNIX_TIMESTAMP())";
+                command.Parameters.AddWithValue("@steamid", steamId.ToString());
+
+                await using var reader = await command.ExecuteReaderAsync();
+                while (await reader.ReadAsync())
                 {
-                    var models = new HashSet<string>(StringComparer.OrdinalIgnoreCase);
-                    await using var connection = new MySqlConnection(connectionString);
-                    await connection.OpenAsync();
-                    await using var command = connection.CreateCommand();
-                    command.CommandText = $@"
-                        SELECT `model`
-                        FROM `{AccessTable}`
-                        WHERE `steamid` = @steamid
-                          AND (`expires` = 0 OR `expires` > UNIX_TIMESTAMP())";
-                    command.Parameters.AddWithValue("@steamid", id.ToString());
-
-                    await using var reader = await command.ExecuteReaderAsync();
-                    while (await reader.ReadAsync())
-                    {
-                        if (!reader.IsDBNull(0))
-                            models.Add(reader.GetString(0));
-                    }
-
-                    var entry = new AccessCacheEntry(models, DateTime.UtcNow.AddSeconds(lifetime));
-                    _accessCache[id] = entry;
-                    return entry;
+                    if (!reader.IsDBNull(0))
+                        purchased[reader.GetString(0)] = reader.GetUInt64(1);
                 }
-                catch (Exception exception)
-                {
-                    Logger.LogError(exception, "Failed to load emote access for SteamID {SteamId}.", id);
 
-                    // Keep previously known access on a transient failure; retry after the cache lifetime.
-                    var models = _accessCache.TryGetValue(id, out var previous)
-                        ? previous.Models
-                        : new HashSet<string>(StringComparer.OrdinalIgnoreCase);
-                    var entry = new AccessCacheEntry(models, DateTime.UtcNow.AddSeconds(lifetime));
-                    _accessCache[id] = entry;
-                    return entry;
-                }
-            });
+                models = purchased;
+            }
+            catch (Exception exception)
+            {
+                Logger.LogError(exception, "Failed to load emote access for SteamID {SteamId}.", steamId);
+            }
+
+            var refreshAfter = DateTimeOffset.UtcNow.AddSeconds(models == null ? AccessRetrySeconds : lifetime);
+            if (!_pluginUnloading)
+                Server.NextWorldUpdate(() => CompleteAccessLoad(steamId, load, models, refreshAfter));
         });
-
-        // Removed only once finished, and only if it is still the same load, so a later refresh can start.
-        task.ContinueWith(t => _accessLoads.TryRemove(new KeyValuePair<ulong, Task<AccessCacheEntry>>(steamId, t)));
-        return task;
     }
 
-    /// <summary>
-    /// Runs <paramref name="action"/> on the game thread once the player's access list is known.
-    /// Runs immediately when it is already cached (a stale entry is used and refreshed in the background).
-    /// </summary>
+    private void CompleteAccessLoad(ulong steamId, object load, Dictionary<string, ulong>? models, DateTimeOffset refreshAfter)
+    {
+        if (_pluginUnloading || !_accessLoads.TryGetValue(steamId, out var current) || !ReferenceEquals(current, load))
+            return;
+
+        _accessLoads.Remove(steamId);
+        _accessCache[steamId] = new AccessCacheEntry(models, refreshAfter);
+
+        if (_pendingAccessActions.Remove(steamId, out var pending) &&
+            pending.Player.IsValidPlayer() && pending.Player.SteamID == steamId)
+            pending.Action();
+    }
+
     private void WithPlayerAccess(CCSPlayerController player, Action action)
     {
         if (_pluginUnloading)
             return;
-        var steamId = player.SteamID;
+        ulong steamId = player.SteamID;
 
-        if (!_databaseAvailable || steamId == 0 || _accessCache.ContainsKey(steamId))
+        if (steamId == 0 || GetPurchasedModels(steamId) != null)
         {
-            IsAccessKnown(steamId); // refreshes in the background if stale
             action();
             return;
         }
 
-        if (_pendingAccessActions.TryGetValue(steamId, out var pending))
-        {
+        // Repeated commands while the first query is pending replace the previous action.
+        if (_pendingAccessActions.TryGetValue(steamId, out var pending) &&
+            pending.Player.EntityHandle.Raw == player.EntityHandle.Raw)
             pending.Action = action;
-            return;
-        }
-        pending = new PendingAccessAction(action);
-        _pendingAccessActions.Add(steamId, pending);
-        LoadAccessAsync(steamId).ContinueWith(_ =>
-        {
-            if (_pluginUnloading)
-                return;
-            Server.NextWorldUpdate(() =>
-            {
-                if (_pluginUnloading || !_pendingAccessActions.TryGetValue(steamId, out var current) ||
-                    !ReferenceEquals(current, pending))
-                    return;
-                _pendingAccessActions.Remove(steamId);
-                if (player.IsValid && player.SteamID == steamId)
-                    pending.Action();
-            });
-        });
+        else
+            _pendingAccessActions[steamId] = new PendingAccessAction(player, action);
     }
 
-    /// <summary>
-    /// True when the player's access list is cached. Kicks off a background (re)load when missing or stale.
-    /// </summary>
-    private bool IsAccessKnown(ulong steamId)
+    private PurchasedModels? GetPurchasedModels(ulong steamId)
     {
-        if (!_databaseAvailable || steamId == 0)
-            return false;
+        if (steamId == 0)
+            return null;
 
-        if (!_accessCache.TryGetValue(steamId, out var cached))
+        var now = DateTimeOffset.UtcNow;
+        var cached = _accessCache.GetValueOrDefault(steamId);
+        if (cached == null || cached.RefreshAfter <= now)
         {
             LoadAccessAsync(steamId);
-            return false;
+            if (cached?.Models == null)
+                return null; // Wait for the first successful load or the retry after an outage.
         }
 
-        if (cached.ExpiresAt <= DateTime.UtcNow)
-            LoadAccessAsync(steamId);
-
-        return true;
+        return new PurchasedModels(cached.Models ?? NoPurchases, (ulong)now.ToUnixTimeSeconds());
     }
 
-    private bool HasPurchasedAccess(ulong steamId, Emote emote)
-    {
-        if (!IsAccessKnown(steamId))
-            return false;
+    private bool HasPurchasedAccess(ulong steamId, Emote emote) =>
+        GetPurchasedModels(steamId)?.Contains(emote.Name) == true;
 
-        return _accessCache.TryGetValue(steamId, out var cached) && cached.Models.Contains(emote.Name);
-    }
-
-    private bool HasPurchasedAccess(CCSPlayerController player, Emote emote)
-    {
-        return HasPurchasedAccess(player.SteamID, emote);
-    }
+    private bool HasPurchasedAccess(CCSPlayerController player, Emote emote) =>
+        HasPurchasedAccess(player.SteamID, emote);
 }

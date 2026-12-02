@@ -5,60 +5,32 @@ namespace FortniteEmotes;
 
 public partial class Plugin
 {
-    public void Transmit_OnLoad()
-    {
-        if (Config.EmoteHidePlayers != 0)
-        {
-            RegisterListener<Listeners.CheckTransmit>(Hook_CheckTransmit);
-        }
-    }
-
-    public void Transmit_OnUnload()
-    {
-        if (Config.EmoteHidePlayers != 0)
-        {
-            RemoveListener<Listeners.CheckTransmit>(Hook_CheckTransmit);
-        }
-    }
-
     private void Hook_CheckTransmit(CCheckTransmitInfoList infoList)
     {
-        if (Config.EmoteHidePlayers == 0 || !g_PlayerSettings.Values.Any(settings => settings.IsDancing))
+        int hideMode = Config.EmoteHidePlayers;
+        if (_activeEmotes.Count == 0 || hideMode is < 1 or > 3)
             return;
 
         List<CCSPlayerController>? targets = null;
-        foreach ((CCheckTransmitInfo info, CCSPlayerController? player) in infoList)
+        foreach (var (info, player) in infoList)
         {
-            if (!player.IsValidPlayer())
-                continue;
-
-            var steamID = player!.SteamID;
-
-            if (!g_PlayerSettings.TryGetValue(steamID, out var settings) || !settings.IsDancing ||
+            if (player is not { IsValid: true, Connected: PlayerConnectedState.Connected } ||
+                !_activeBySteamId.TryGetValue(player.SteamID, out var session) ||
+                player.EntityHandle.Raw != session.ControllerHandle ||
                 player.Pawn.Value?.As<CCSPlayerPawnBase>().PlayerState == CSPlayerState.STATE_OBSERVER_MODE)
                 continue;
 
             targets ??= Utilities.GetPlayers();
             foreach (var target in targets)
             {
-                if (target.IsHLTV || target.Slot == player.Slot)
+                if (target.IsHLTV || target.Slot == session.Slot ||
+                    target.PlayerPawn.Value is not { IsValid: true } pawn)
                     continue;
 
-                var pawn = target.PlayerPawn.Value;
-
-                if (pawn == null || !pawn.IsValid)
-                    continue;
-
-                switch (Config.EmoteHidePlayers)
+                switch (hideMode)
                 {
-                    case 1:
-                        if (player.Team != target.Team)
-                            info.TransmitEntities.Remove((int)pawn.Index);
-                        break;
-                    case 2:
-                        if (player.Team == target.Team)
-                            info.TransmitEntities.Remove((int)pawn.Index);
-                        break;
+                    case 1 when player.Team != target.Team:
+                    case 2 when player.Team == target.Team:
                     case 3:
                         info.TransmitEntities.Remove((int)pawn.Index);
                         break;
