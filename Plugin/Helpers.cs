@@ -262,9 +262,11 @@ public partial class Plugin
             if (Config.DebugLogs) DebugLogs($"{target.PlayerName} added cd: {cdTime}s");
         }
 
-        string emoteName = $"{Localizer.ForPlayer(target, $"{emote.Name}")}";
-
-        target.PrintToChat($" {Localizer.ForPlayer(target, "emote.prefix")} {Localizer.ForPlayer(target, "emote.playing", emoteName)}");
+        if (Config.ShowPlayingMessage)
+        {
+            string emoteName = Localizer.ForPlayer(target, emote.Name);
+            target.PrintToChat($" {Localizer.ForPlayer(target, "emote.prefix")} {Localizer.ForPlayer(target, "emote.playing", emoteName)}");
+        }
 
         if (Config.SoundModuleEnabled)
         {

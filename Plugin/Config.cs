@@ -9,6 +9,9 @@ public partial class PluginConfig : BasePluginConfig
     [JsonPropertyName("Database")]
     public DatabaseConfig Database { get; set; } = new();
 
+    [JsonPropertyName("ShowPlayingMessage")]
+    public bool ShowPlayingMessage { get; set; } = true;
+
     [JsonPropertyName("EmoteAllowedPeriod")]
     public int EmoteAllowedPeriod { get; set; } = 0;
 
