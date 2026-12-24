@@ -10,10 +10,9 @@ public partial class Plugin
     [GameEventHandler(HookMode.Pre)]
     public HookResult OnRoundPreStart(EventRoundPrestart @event, GameEventInfo @info)
     {
+        CancelRoundEndStop();
         g_bRoundEnd = false;
         StopAllEmotes();
-        playerWeapons.Clear();
-        playerItems.Clear();
         EmitSoundExtension.ClearSounds();
         return HookResult.Continue;
     }
@@ -21,10 +20,15 @@ public partial class Plugin
     [GameEventHandler]
     public HookResult OnRoundEnd(EventRoundEnd @event, GameEventInfo @info)
     {
+        CancelRoundEndStop();
         g_bRoundEnd = true;
 
         var roundRestartDelay = ConVar.Find("mp_round_restart_delay")?.GetPrimitiveValue<float>() ?? 7.0f;
-        AddMapTimer(Math.Max(0.1f, roundRestartDelay - 0.2f), StopAllEmotes);
+        _roundEndStop = AddMapTimer(Math.Max(0.1f, roundRestartDelay - 0.2f), () =>
+        {
+            _roundEndStop = null;
+            StopAllEmotes();
+        });
         return HookResult.Continue;
     }
 
