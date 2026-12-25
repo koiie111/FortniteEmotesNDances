@@ -10,6 +10,7 @@ public partial class Plugin
     {
         internal readonly CCSPlayerController Player = player;
         internal readonly ulong SteamId = player.SteamID;
+        internal readonly EmoteInventory Inventory = new();
         internal readonly int Slot = player.Slot;
         internal readonly uint ControllerHandle = player.EntityHandle.Raw;
         internal readonly uint PawnHandle = player.PlayerPawn.Raw;
@@ -120,8 +121,6 @@ public partial class Plugin
 
     public void OnTick()
     {
-        int? tick = null;
-
         for (var node = _activeEmotes.First; node != null;)
         {
             var session = node.Value;
@@ -150,18 +149,7 @@ public partial class Plugin
             if (!Config.EmoteFreezePlayer && session.Animation.IsValid)
                 UpdateAnimationPosition(session.Animation, pawn!);
 
-            var weapon = pawn!.WeaponServices?.ActiveWeapon.Value;
-            if (weapon is not { IsValid: true })
-                continue;
-
-            int now = tick ??= Server.TickCount;
-            if (weapon.NextSecondaryAttackTick > now + (64 * 60))
-                continue;
-
-            weapon.NextPrimaryAttackTick = now + (64 * 120);
-            Utilities.SetStateChanged(weapon, "CBasePlayerWeapon", "m_nNextPrimaryAttackTick");
-            weapon.NextSecondaryAttackTick = now + (64 * 120);
-            Utilities.SetStateChanged(weapon, "CBasePlayerWeapon", "m_nNextSecondaryAttackTick");
+            session.Inventory.Update(pawn!);
         }
     }
 }

@@ -10,6 +10,8 @@ public partial class Plugin
     // timer, but the delegate passed to its constructor has a permanent FunctionReference.
     private readonly Dictionary<CSSTimer, int> _mapTimers = new();
 
+    private CSSTimer? _roundEndStop;
+
     private CSSTimer AddMapTimer(float delay, Action callback, bool repeat = false)
     {
         CSSTimer? timer = null;
@@ -51,8 +53,18 @@ public partial class Plugin
         ReleaseMapTimer(timer);
     }
 
+    private void CancelRoundEndStop()
+    {
+        if (_roundEndStop == null)
+            return;
+
+        CancelMapTimer(_roundEndStop);
+        _roundEndStop = null;
+    }
+
     private void CancelMapTimers()
     {
+        CancelRoundEndStop();
         foreach (var timer in _mapTimers.Keys.ToArray())
             CancelMapTimer(timer);
     }

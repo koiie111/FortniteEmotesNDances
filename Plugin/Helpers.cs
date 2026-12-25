@@ -3,7 +3,6 @@ using CounterStrikeSharp.API.Core;
 using CounterStrikeSharp.API.Modules.Admin;
 using CounterStrikeSharp.API.Modules.Entities.Constants;
 using CounterStrikeSharp.API.Modules.Memory;
-using CounterStrikeSharp.API.Modules.Memory.DynamicFunctions;
 using CounterStrikeSharp.API.Modules.Utils;
 using CSSTimer = CounterStrikeSharp.API.Modules.Timers.Timer;
 using CounterStrikeSharp.API.Modules.UserMessages;
@@ -174,8 +173,6 @@ public partial class Plugin
 
         SetCollision(prop, CollisionGroup.COLLISION_GROUP_NEVER, SolidType_t.SOLID_NONE, 12);
 
-        HidePlayerGloves(target);
-
         SetPropInvisible(prop);
 
         string model = target.PlayerPawn.Value.GetModel() ?? string.Empty;
@@ -198,8 +195,6 @@ public partial class Plugin
                     SetPawnInvisible(pawn!);
             });
         }
-
-        ClearPlayerWeapons(target);
 
         Server.NextWorldUpdate(() =>
         {
@@ -250,6 +245,7 @@ public partial class Plugin
 
         session.Camera = SetCam(session);
         ActivateEmote(session, useAnimationOutput);
+        session.Inventory.Update(target.PlayerPawn.Value!);
 
         if (player == null)
         {
@@ -473,19 +469,20 @@ public partial class Plugin
         var pawn = GetSessionPawn(session);
         try
         {
+            session.Inventory.Restore();
             if (pawn is { IsValid: true })
             {
                 if (settings.CurrentSound.Length != 0)
                     session.Player.StopSound(settings.CurrentSound);
+
+                if (Config.EmoteGlovesFix && IsAlive(pawn))
+                    RefreshGlovesModel(pawn);
 
                 RestorePlayerAfterEmote(session.Player, settings, session.Camera?.EntityHandle.Raw);
             }
         }
         finally
         {
-            playerWeapons.Remove(session.Slot);
-            playerItems.Remove(session.Slot);
-            g_GloveSnapshots.Remove(session.SteamId);
             EmitSoundExtension.ForgetPlayer(session.Player);
             settings.Reset();
             if (session.Clone is { IsValid: true }) session.Clone.Remove();
@@ -497,23 +494,11 @@ public partial class Plugin
     private void RestorePlayerAfterEmote(CCSPlayerController player, PlayerSettings settings, uint? oldCamera)
     {
         ResetCam(player, oldCamera);
-        GivePlayerWeaponsBack(player);
         SetPlayerVisible(player);
 
         if (!HasKitsuneMenu(player) && player.PlayerPawn.IsValidPawnAlive() &&
             settings.PlayerMoveType != player.PlayerPawn.Value!.ActualMoveType)
             SetPlayerMoveType(player, settings.PlayerMoveType);
-
-        RestorePlayerGloves(player);
-
-        var activeWeapon = player.PlayerPawn.Value?.WeaponServices?.ActiveWeapon.Value;
-        if (activeWeapon is { IsValid: true })
-        {
-            activeWeapon.NextPrimaryAttackTick = -1;
-            Utilities.SetStateChanged(activeWeapon, "CBasePlayerWeapon", "m_nNextPrimaryAttackTick");
-            activeWeapon.NextSecondaryAttackTick = -1;
-            Utilities.SetStateChanged(activeWeapon, "CBasePlayerWeapon", "m_nNextSecondaryAttackTick");
-        }
     }
 
     private static void SetCollision(CBaseEntity entity, CollisionGroup collisionGroup, SolidType_t solidType, byte solidFlags)
@@ -710,381 +695,6 @@ public partial class Plugin
         player.PlayerPawn.Value!.MoveType = type;
         player.PlayerPawn.Value.ActualMoveType = type;
         Utilities.SetStateChanged(player.PlayerPawn.Value, "CBaseEntity", "m_MoveType");
-    }
-
-    public string GetWeaponClassname(CBasePlayerWeapon weapon)
-    {
-        string classname;
-        int defIndex = weapon.AttributeManager.Item.ItemDefinitionIndex;
-
-        switch (defIndex)
-        {
-            case 23:
-                {
-                    classname = "weapon_mp5sd";
-                    break;
-                }
-            case 41:
-                {
-                    classname = "weapon_knifegg";
-                    break;
-                }
-            case 42:
-                {
-                    classname = "weapon_knife";
-                    break;
-                }
-            case 59:
-                {
-                    classname = "weapon_knife_t";
-                    break;
-                }
-            case 60:
-                {
-                    classname = "weapon_m4a1_silencer";
-                    break;
-                }
-            case 61:
-                {
-                    classname = "weapon_usp_silencer";
-                    break;
-                }
-            case 63:
-                {
-                    classname = "weapon_cz75a";
-                    break;
-                }
-            case 64:
-                {
-                    classname = "weapon_revolver";
-                    break;
-                }
-            default:
-                {
-                    classname = weapon.DesignerName;
-                    break;
-                }
-        }
-        return classname;
-    }
-
-    private void ClearPlayerWeapons(CCSPlayerController player)
-    {
-        if (!player.IsValidPlayer() || !player.PlayerPawn.IsValidPawnAlive())
-            return;
-
-        var weaponServices = player.PlayerPawn.Value!.WeaponServices;
-
-        if (weaponServices == null || player.PlayerPawn.Value.ItemServices == null)
-            return;
-
-        Dictionary<string, List<(int, int)>> weaponsWithAmmo = [];
-        Dictionary<int, ushort> itemsWithAmmo = [];
-
-        var myWeapons = weaponServices.MyWeapons;
-        foreach (var gun in myWeapons)
-        {
-            var weapon = gun.Value;
-            if (weapon != null)
-            {
-                int clip1 = weapon.Clip1;
-                int reservedAmmo = weapon.ReserveAmmo[0];
-
-                var weaponName = GetWeaponClassname(weapon);
-
-                if (!weaponsWithAmmo.TryGetValue(weaponName, out var value))
-                {
-                    value = [];
-                    weaponsWithAmmo.Add(weaponName, value);
-                }
-
-                value.Add((clip1, reservedAmmo));
-            }
-        }
-        for (int i = 0; i < 32; i++)
-        {
-            itemsWithAmmo.Add(i, weaponServices.Ammo[i]);
-        }
-        playerWeapons[player.Slot] = weaponsWithAmmo;
-        playerItems[player.Slot] = itemsWithAmmo;
-        player.RemoveWeapons();
-    }
-
-    private void GivePlayerWeaponsBack(CCSPlayerController player)
-    {
-        if (!player.IsValidPlayer() || !player.PlayerPawn.IsValidPawnAlive())
-            return;
-
-        var weaponServices = player.PlayerPawn.Value!.WeaponServices;
-
-        if (weaponServices == null)
-            return;
-
-        if (playerWeapons.TryGetValue(player.Slot, out var weaponsWithAmmo) && playerItems.TryGetValue(player.Slot, out var itemsWithAmmo))
-        {
-            foreach (var weapon in weaponsWithAmmo)
-            {
-                foreach (var ammo in weapon.Value)
-                {
-                    try
-                    {
-                        var newWeapon = player.GiveNamedItem<CBasePlayerWeapon>(weapon.Key);
-                        if (newWeapon is not { IsValid: true }) continue;
-
-                        newWeapon.Clip1 = ammo.Item1;
-                        newWeapon.ReserveAmmo[0] = ammo.Item2;
-                    }
-                    catch (Exception ex)
-                    {
-                        Logger.LogWarning("Error giving weapon: " + ex.Message);
-                    }
-                }
-            }
-
-            foreach (var item in itemsWithAmmo)
-            {
-                weaponServices.Ammo[item.Key] = item.Value;
-            }
-        }
-        playerWeapons.Remove(player.Slot);
-        playerItems.Remove(player.Slot);
-    }
-
-    private static void SetPlayerWeaponVisible(CCSPlayerController player)
-    {
-        if (!player.IsValidPlayer() || !player.PlayerPawn.IsValidPawnAlive())
-            return;
-
-        var playerPawnValue = player.PlayerPawn.Value;
-
-        var activeWeapon = playerPawnValue!.WeaponServices?.ActiveWeapon.Value;
-        if (activeWeapon != null && activeWeapon.IsValid)
-        {
-            activeWeapon.Render = Color.FromArgb(255, 255, 255, 255);
-            activeWeapon.ShadowStrength = 1.0f;
-            Utilities.SetStateChanged(activeWeapon, "CBaseModelEntity", "m_clrRender");
-        }
-
-        var myWeapons = playerPawnValue.WeaponServices?.MyWeapons;
-        if (myWeapons != null)
-        {
-            foreach (var gun in myWeapons)
-            {
-                var weapon = gun.Value;
-                if (weapon != null)
-                {
-                    weapon.Render = Color.FromArgb(255, 255, 255, 255);
-                    weapon.ShadowStrength = 1.0f;
-                    Utilities.SetStateChanged(weapon, "CBaseModelEntity", "m_clrRender");
-                }
-            }
-        }
-    }
-
-    // Stopped working after 15/10/2025 patch
-    private static void SetPlayerWeaponInvisible(CCSPlayerController player)
-    {
-        if (!player.IsValidPlayer() || !player.PlayerPawn.IsValidPawnAlive())
-            return;
-
-        var playerPawnValue = player.PlayerPawn.Value;
-
-        var activeWeapon = playerPawnValue!.WeaponServices?.ActiveWeapon.Value;
-        if (activeWeapon != null && activeWeapon.IsValid)
-        {
-            activeWeapon.Render = Color.FromArgb(0, 255, 255, 255);
-            activeWeapon.ShadowStrength = 0.0f;
-            Utilities.SetStateChanged(activeWeapon, "CBaseModelEntity", "m_clrRender");
-        }
-
-        var myWeapons = playerPawnValue.WeaponServices?.MyWeapons;
-        if (myWeapons != null)
-        {
-            foreach (var gun in myWeapons)
-            {
-                var weapon = gun.Value;
-                if (weapon != null)
-                {
-                    weapon.Render = Color.FromArgb(0, 255, 255, 255);
-                    weapon.ShadowStrength = 0.0f;
-                    Utilities.SetStateChanged(weapon, "CBaseModelEntity", "m_clrRender");
-                }
-            }
-        }
-    }
-
-    private class GloveSnapshot
-    {
-        public uint PawnHandle { get; init; }
-        public ushort ItemDefinitionIndex { get; init; }
-        public List<(ushort Index, float Value)> DynamicAttributes { get; init; } = new();
-        public List<(ushort Index, float Value)> StaticAttributes { get; init; } = new();
-        public bool HasAttributes => DynamicAttributes.Count > 0 || StaticAttributes.Count > 0;
-    }
-
-    private readonly Dictionary<ulong, GloveSnapshot> g_GloveSnapshots = new();
-
-    // Glove skins (e.g. from WeaponPaints) only use these attributes
-    private static readonly Dictionary<ushort, string> GloveAttributeNames = new()
-    {
-        { 6, "set item texture prefab" },
-        { 7, "set item texture seed" },
-        { 8, "set item texture wear" },
-    };
-
-    private static MemoryFunctionVoid<nint, string, float>? _setOrAddAttributeValueByName;
-    private static bool _setOrAddAttributeValueByNameLoaded = false;
-
-    private MemoryFunctionVoid<nint, string, float>? GetSetOrAddAttributeValueByName()
-    {
-        if (_setOrAddAttributeValueByNameLoaded)
-            return _setOrAddAttributeValueByName;
-
-        _setOrAddAttributeValueByNameLoaded = true;
-
-        // Signature is shipped by WeaponPaints in its gamedata
-        try
-        {
-            var signature = GameData.GetSignature("CAttributeList_SetOrAddAttributeValueByName");
-            if (!string.IsNullOrEmpty(signature))
-            {
-                _setOrAddAttributeValueByName = new MemoryFunctionVoid<nint, string, float>(signature);
-                return _setOrAddAttributeValueByName;
-            }
-        }
-        catch (Exception ex)
-        {
-            DebugLogs($"Failed to load CAttributeList_SetOrAddAttributeValueByName: {ex.Message}");
-        }
-
-        Logger.LogWarning("CAttributeList_SetOrAddAttributeValueByName signature not found, custom gloves will not be touched during emotes.");
-        return null;
-    }
-
-    // NetworkedVector<T> only enumerates CHandle<T>, so read the CUtlVector<CEconItemAttribute> manually
-    private static unsafe List<(ushort Index, float Value)>? ReadAttributes(CAttributeList list)
-    {
-        var vector = list.Attributes;
-        int count = vector.Count;
-        if (count == 0)
-            return new();
-        if (count < 0 || count > 64)
-            return null;
-
-        int elementSize = Schema.GetClassSize("CEconItemAttribute");
-        nint memory = *(nint*)(vector.Handle + 8);
-        if (elementSize <= 0 || memory == IntPtr.Zero)
-            return null;
-
-        var result = new List<(ushort, float)>(count);
-        for (int i = 0; i < count; i++)
-        {
-            var attribute = new CEconItemAttribute(memory + i * elementSize);
-            result.Add((attribute.AttributeDefinitionIndex, attribute.Value));
-        }
-        return result;
-    }
-
-    private void HidePlayerGloves(CCSPlayerController player)
-    {
-        if (!Config.EmoteGlovesFix)
-            return;
-
-        try
-        {
-            if (!player.IsValidPlayer() || !player.PlayerPawn.IsValidPawnAlive())
-                return;
-
-            var pawn = player.PlayerPawn.Value;
-            if (pawn == null)
-                return;
-
-            CEconItemView item = pawn.EconGloves;
-
-            var dynamicAttributes = ReadAttributes(item.NetworkedDynamicAttributes);
-            var staticAttributes = ReadAttributes(item.AttributeList);
-
-            // Unable to remember the gloves, so leave them untouched
-            if (dynamicAttributes == null || staticAttributes == null)
-                return;
-
-            // Only known glove attributes can be given back
-            if (dynamicAttributes.Concat(staticAttributes).Any(a => !GloveAttributeNames.ContainsKey(a.Index)))
-                return;
-
-            var snapshot = new GloveSnapshot
-            {
-                PawnHandle = pawn.EntityHandle.Raw,
-                ItemDefinitionIndex = item.ItemDefinitionIndex,
-                DynamicAttributes = dynamicAttributes,
-                StaticAttributes = staticAttributes,
-            };
-
-            // Keep an older snapshot if gloves are still cleared by us on the same pawn
-            if (!snapshot.HasAttributes && g_GloveSnapshots.TryGetValue(player.SteamID, out var existing) && existing.PawnHandle == pawn.EntityHandle.Raw)
-                snapshot = existing;
-
-            // Clearing custom gloves is only safe when we are able to give them back
-            if (snapshot.HasAttributes && GetSetOrAddAttributeValueByName() == null)
-                return;
-
-            g_GloveSnapshots[player.SteamID] = snapshot;
-
-            item.NetworkedDynamicAttributes.Attributes.RemoveAll();
-            item.AttributeList.Attributes.RemoveAll();
-
-            RefreshGlovesModel(pawn);
-        }
-        catch (Exception ex)
-        {
-            g_GloveSnapshots.Remove(player.SteamID);
-            Logger.LogWarning("Failed to hide gloves for emote: {0}", ex.Message);
-        }
-    }
-
-    private void RestorePlayerGloves(CCSPlayerController player)
-    {
-        if (!g_GloveSnapshots.Remove(player.SteamID, out var snapshot))
-            return;
-
-        try
-        {
-            if (!player.IsValidPlayer() || !player.PlayerPawn.IsValidPawnAlive())
-                return;
-
-            var pawn = player.PlayerPawn.Value;
-            if (pawn == null || pawn.EntityHandle.Raw != snapshot.PawnHandle)
-                return;
-
-            CEconItemView item = pawn.EconGloves;
-
-            // Gloves were changed meanwhile (e.g. re-given by WeaponPaints), leave them as is
-            if (item.ItemDefinitionIndex != snapshot.ItemDefinitionIndex
-                || item.NetworkedDynamicAttributes.Attributes.Count > 0
-                || item.AttributeList.Attributes.Count > 0)
-                return;
-
-            if (snapshot.HasAttributes)
-            {
-                var setAttribute = GetSetOrAddAttributeValueByName();
-                if (setAttribute == null)
-                    return;
-
-                foreach (var (index, value) in snapshot.DynamicAttributes)
-                    setAttribute.Invoke(item.NetworkedDynamicAttributes.Handle, GloveAttributeNames[index], value);
-
-                foreach (var (index, value) in snapshot.StaticAttributes)
-                    setAttribute.Invoke(item.AttributeList.Handle, GloveAttributeNames[index], value);
-
-                item.Initialized = true;
-            }
-
-            RefreshGlovesModel(pawn);
-        }
-        catch (Exception ex)
-        {
-            Logger.LogWarning("Failed to restore gloves after emote: {0}", ex.Message);
-        }
     }
 
     private static void RefreshGlovesModel(CCSPlayerPawn pawn)
@@ -1319,19 +929,6 @@ internal static class CHandleCBasePlayerPawnEx
     internal static bool IsValidPawnAlive(this CHandle<CBasePlayerPawn>? pawn)
     {
         return IsValidPawn(pawn) && pawn!.Value!.LifeState == (byte)LifeState_t.LIFE_ALIVE && pawn.Value.Health > 0;
-    }
-}
-
-internal static class CHandleCBasePlayerWeaponEx
-{
-    internal static bool IsValidWeapon(this CHandle<CBasePlayerWeapon>? weapon)
-    {
-        return weapon != null
-        && weapon.IsValid
-        && weapon.Value != null
-        && weapon.Value.IsValid
-        && weapon.Value.Entity != null
-        && !string.IsNullOrEmpty(weapon.Value.DesignerName);
     }
 }
 

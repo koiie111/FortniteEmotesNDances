@@ -40,10 +40,6 @@ public partial class Plugin : BasePlugin, IPluginConfig<PluginConfig>
 
     private CCSGameRules? g_GameRules = null;
 
-    private Dictionary<int, Dictionary<string, List<(int, int)>>> playerWeapons = [];
-
-    private Dictionary<int, Dictionary<int, ushort>> playerItems = [];
-
     public FakeConVar<bool> EmotesEnable = new("css_fortnite_emotes_enable", "ConVar to toggle emotes and dances", true);
 
     public void OnConfigParsed(PluginConfig config)
@@ -464,12 +460,6 @@ public partial class Plugin : BasePlugin, IPluginConfig<PluginConfig>
         g_GameRules = null;
 
         EmitSoundExtension.ClearSounds();
-
-        playerWeapons.Clear();
-
-        playerItems.Clear();
-
-        g_GloveSnapshots.Clear();
 
         int mapGeneration = _mapGeneration;
         AddMapTimer(1.0f, () =>

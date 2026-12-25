@@ -86,9 +86,6 @@ public partial class Plugin
             if (_activeBySteamId.TryGetValue(steamId, out var session) && session.Owns(player))
                 StopActiveEmote(session);
             g_PlayerSettings.Remove(steamId);
-            g_GloveSnapshots.Remove(steamId);
-            playerWeapons.Remove(player.Slot);
-            playerItems.Remove(player.Slot);
         }
 
         return HookResult.Continue;
